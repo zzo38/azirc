@@ -1,9 +1,11 @@
 #if 0
-gcc -g -O0 -o ~/bin/azirc main.c -lssl
+gcc -g -O0 -o ~/bin/azirc main.c -lssl -lpcre2-8
 exit
 #endif
 
 #define _GNU_SOURCE
+#define PCRE2_CODE_UNIT_WIDTH 8
+#include <alloca.h>
 #include <arpa/inet.h>
 #include <err.h>
 #include <errno.h>
@@ -12,6 +14,7 @@ exit
 #include <netinet/tcp.h>
 #include <openssl/bio.h>
 #include <openssl/ssl.h>
+#include <pcre2.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,20 +40,39 @@ typedef struct {
 } MacroInfo;
 
 typedef struct {
+  pcre2_code*pattern;
+  uint8_t kind,group;
+} FilterInfo;
+
+typedef struct {
   uint32_t offset,length;
   uint8_t kind,command;
-  char date[17];
+  char date[16]; // YYYYMMDDHHMMSS..
 } ScrollbackLine;
 
 #define COMMAND_SLASH 0x01
 #define COMMAND_AT 0x02
 #define COMMAND_BANG 0x04
-#define COMMAND_SEMI 0x08
+#define COMMAND_TAB 0x08
 
 #define SCRBACK_REMOTE 0x01
 #define SCRBACK_SYSTEM 0x02
 #define SCRBACK_MARKED 0x04
 #define SCRBACK_COMMAND 0x08
+#define SCRBACK_PASSWORD 0x10
+#define SCRBACK_LOG 0x20
+#define SCRBACK_EXCLUDE 0x40
+#define SCRBACK_DAYGROUP 0x80
+
+#define FILTER_REMOTE 0x01
+#define FILTER_SYSTEM 0x02
+#define FILTER_WINDOW 0x04
+#define FILTER_INVERT 0x08
+
+#define ITEMTIME_NONE 0
+#define ITEMTIME_TIME 1
+#define ITEMTIME_DATETIME 2
+#define ITEMTIME_DAYGROUP 3
 
 enum {
   COLOR_BACKGROUND=0,
@@ -70,7 +92,10 @@ enum {
   COLOR_CONTROL_CHAR=14,
   COLOR_OWN_PREFIX=15,
   COLOR_MIDLINE_TIME=16,
-  COLOR_SEMI_COMMAND=17,
+  COLOR_TAB_COMMAND=17,
+  COLOR_PASSWORD=18,
+  COLOR_MARKED=19,
+  COLOR_WRAP=20,
   NCOLORS
 };
 
@@ -100,6 +125,7 @@ static FILE*sysecho;
 static char sysechobuf[3000];
 static uint16_t sysechocur=0;
 static char showcurtime=0;
+static char showitemtime=ITEMTIME_NONE;
 static SSL_CTX*sslctx;
 static char midformat[512];
 static FILE*logfile;
@@ -111,8 +137,18 @@ static uint8_t*scrollback;
 static uint32_t scrollsize=1000000;
 static ScrollbackLine*scrolllines;
 static uint32_t nscrolllines=256;
-static uint32_t firstline,lastline;
+static uint32_t firstline,lastline,viewline;
+static uint8_t viewline1;
 static char curchannel[256];
+static MacroInfo*macros;
+static int nmacros;
+static char r_host[256];
+static char r_port[16];
+static uint8_t r_proto;
+static char scroll_lock=0;
+static char top_changed=0;
+static char lastdate[8];
+static char use_debug=0;
 
 static char*colors[NCOLORS]={
   [COLOR_BACKGROUND]="40;37",
@@ -132,7 +168,10 @@ static char*colors[NCOLORS]={
   [COLOR_CONTROL_CHAR]="45;30",
   [COLOR_OWN_PREFIX]="40;32",
   [COLOR_MIDLINE_TIME]="46;1;33",
-  [COLOR_SEMI_COMMAND]="40;1;37",
+  [COLOR_TAB_COMMAND]="40;1;37",
+  [COLOR_PASSWORD]="40;31",
+  [COLOR_MARKED]="43;1;30",
+  [COLOR_WRAP]="40;33",
 };
 
 #define X(x) static void cmd_##x(int,char**);
@@ -148,9 +187,11 @@ static const int ncommands=0
 #include "command.inc"
 #undef X
 ;
+#define DefineCommand(x) static typeof(cmd_##x(0,0)) cmd_##x(int argc,char**argv)
+// where typeof(cmd_##x(0,0)) is always void
 
 static void chld_act_function(int sig,siginfo_t*info,void*ucon) {
-  if(info->si_code==CLD_STOPPED) child_status=1; else if(info->si_code!=CLD_CONTINUED) child_status=2;
+  if(info->si_code==CLD_STOPPED) child_status=(use_debug?3:1); else if(info->si_code!=CLD_CONTINUED) child_status=2;
 }
 
 static const struct sigaction chld_act={
@@ -175,6 +216,48 @@ static void log_time(char c) {
   }
 }
 
+static void log_send(uint8_t kind,uint8_t command,char*data,size_t len) {
+  time_t t=time(0);
+  struct tm r={};
+  ScrollbackLine v={.kind=kind,.command=command,.length=len};
+  ScrollbackLine*w;
+  //TODO: filters
+  if(((kind&SCRBACK_LOG) || (!scrollback || (kind&SCRBACK_SYSTEM))) && logfile) {
+    log_time(kind&SCRBACK_SYSTEM?'*':kind&SCRBACK_REMOTE?'<':'>');
+    fwrite(data,1,len,logfile);
+    fputc('\n',logfile);
+  }
+  if(!scrollback || !scrolllines) return;
+  localtime_r(&t,&r);
+  snprintf(v.date,16,"%04d%02d%02d%02d%02d%02d",r.tm_year+1900,r.tm_mon+1,r.tm_mday,r.tm_hour,r.tm_min,r.tm_sec);
+  if(v.length>scrollsize) v.length=scrollsize;
+  if(firstline!=lastline || scrolllines[firstline].length) {
+    v.offset=scrolllines[lastline].offset+scrolllines[lastline].length;
+    if(++lastline==nscrolllines) lastline=0;
+    if(v.offset+v.length>scrollsize) {
+      v.offset=0;
+      while(firstline!=lastline && scrolllines[firstline].offset<v.length) {
+        if(++firstline==nscrolllines) firstline=0;
+      }
+    } else {
+      while(firstline!=lastline && (w=scrolllines+firstline) &&
+       ((w->offset>=v.offset && w->offset<v.offset+v.length) || (v.offset>=w->offset && v.offset<w->offset+w->length))) {
+        if(++firstline==nscrolllines) firstline=0;
+      }
+      if(firstline==lastline) v.offset=0;
+    }
+    scrolllines[firstline].kind|=SCRBACK_DAYGROUP;
+  }
+  if(firstline==lastline || memcmp(lastdate,v.date,8)) {
+    v.kind|=SCRBACK_DAYGROUP;
+    memcpy(lastdate,v.date,8);
+  }
+  memcpy(scrollback+v.offset,data,v.length);
+  scrolllines[lastline]=v;
+  if(!scroll_lock && !(v.kind&SCRBACK_EXCLUDE)) viewline=lastline,viewline1=0;
+  top_changed=1;
+}
+
 static void set_tty(void) {
   struct termios t={.c_iflag=IMAXBEL|BRKINT,.c_oflag=ONLCR};
   t.c_cflag=orig_setup_tty.c_cflag;
@@ -184,15 +267,148 @@ static void set_tty(void) {
   fflush(stdout);
 }
 
+static int mid_field(char id,char*f,int m) {
+  int n;
+  switch(id) {
+    case 'E':
+      for(n=0;n<iesclen;n++) f[n]=(iesc[n]&0xFF)<=0x20?(iesc[n]|0x40):(iesc[n]&0xFF)>=0x7F?'?':iesc[n];
+      f[iesclen]=0;
+      break;
+    case 'H': if(bio) snprintf(f,256,"%s:%s",r_host,r_port); break;
+    case 'c': snprintf(f,256,"%d",ttycols); break;
+    case 'h': if(bio) strcpy(f,r_host); break;
+    case 'n': if(bio) strcpy(f,r_port); break;
+    case 'r': snprintf(f,256,"%d",ttyrows); break;
+  }
+}
+
+static inline int item_rows(const ScrollbackLine*x) {
+  int n=x->length+"\x00\x09\x0F\x09"[showitemtime]+__builtin_popcount(x->command);
+  if((x->kind&SCRBACK_EXCLUDE) || !x->length) return 0;
+  if(x->kind&SCRBACK_PASSWORD) return ((x->kind&SCRBACK_DAYGROUP) && showitemtime==ITEMTIME_DAYGROUP)?2:1;
+  if((x->kind&SCRBACK_MARKED) && !showitemtime) n++;
+  if(!(x->kind&0x4B)) n++;
+  return (n<0?0:(n+ttycols-2)/(ttycols-1)?:1)+((x->kind&SCRBACK_DAYGROUP)&&showitemtime==3?1:0);
+}
+
+static inline int item_show(const ScrollbackLine*x,int ma) {
+  static char b[0x8000];
+  static char bc[0x8000];
+  char*d=scrollback+x->offset;
+  uint32_t k;
+  int i;
+  int n=0;
+  int s=0;
+  int sc=COLOR_COMMAND;
+  int cx=0;
+  int cy=0;
+  if((x->kind&SCRBACK_EXCLUDE) || !x->length) return 0;
+  if(showitemtime==ITEMTIME_DAYGROUP && (x->kind&SCRBACK_DAYGROUP)) {
+    printf("\e[0;%sm[%4.4s-%2.2s-%2.2s]\e[1E",colors[COLOR_DATE],x->date,x->date+4,x->date+6);
+    if(++cy==ma) return cy;
+  }
+  switch(showitemtime) {
+    case ITEMTIME_DATETIME: cx+=6,printf("\e[0;%sm%2.2s-%2.2s ",colors[COLOR_DATE],x->date+4,x->date+6);
+    default: cx+=8,printf("\e[0;%sm%2.2s:%2.2s:%2.2s",colors[COLOR_TIME],x->date+8,x->date+10,x->date+12);
+    if(!(x->kind&SCRBACK_MARKED)) cx++,printf("\e[0;%sm ",colors[COLOR_NORMAL]);
+    case ITEMTIME_NONE: if(x->kind&SCRBACK_MARKED) cx++,printf("\e[0;%sm\e(0n\e(B",colors[COLOR_MARKED]);
+  }
+  if(x->kind&SCRBACK_REMOTE) s=4;
+  if(x->kind&SCRBACK_SYSTEM) sc=COLOR_SYSTEM,s=-1;
+  if(x->command&COMMAND_TAB) b[n]=0x00,bc[n]=COLOR_ENTRY_PREFIX,sc=COLOR_TAB_COMMAND,++n,s=2;
+  if(x->command&COMMAND_SLASH) b[n]='/',bc[n]=COLOR_ENTRY_PREFIX,sc=COLOR_SLASH_COMMAND,++n,s=2;
+  if(x->command&COMMAND_BANG) b[n]='!',bc[n]=COLOR_ENTRY_PREFIX,sc=COLOR_TEXT,++n,s=1;
+  if(!(x->kind&0x4B)) b[n]='>',bc[n]=COLOR_OWN_PREFIX,sc=COLOR_COMMAND,++n,s=4;
+  if(!s && *d==':') sc=COLOR_NAME,s=3;
+  for(k=0;k<x->length && n<0x8000;k++) {
+    b[n]=i=d[k]; bc[n]=sc;
+    if(i&~0x7F) b[n]='$',bc[n]=COLOR_CONTROL_CHAR;
+    else if(i==0x7F) b[n]='?',bc[n]=COLOR_CONTROL_CHAR;
+    else if(i<0x20) b[n]+='@',bc[n]=COLOR_CONTROL_CHAR;
+    switch(s) {
+      case 0: if(i==':') bc[n]=COLOR_COLON,sc=COLOR_TEXT,s=1; else if(i!=' ') s=2; break;
+      case 1: if(!i) s=2; break;
+      case 2: if(i==' ') bc[n]=COLOR_NORMAL,sc=COLOR_TEXT,s=0; break;
+      case 3: if(i==' ') bc[n]=COLOR_NORMAL,sc=COLOR_COMMAND,s=4; break;
+      case 4: if(i==' ') bc[n]=COLOR_NORMAL,sc=COLOR_TEXT; else if(i==':') bc[n]=COLOR_COLON,s=-1; else s=5; break;
+      case 5: if(i==' ') s=4; break;
+    }
+    ++n;
+  }
+  sc=-1;
+  for(i=0;i<n;i++) {
+    if(cx>=ttycols) {
+      if(++cy==ma) return cy;
+      printf("\e[0;%sm\e[1E\e(0x\e(B",colors[sc=COLOR_WRAP]);
+      cx=1;
+    }
+    if(sc!=bc[i]) printf("\e[0;%sm",colors[sc=bc[i]]);
+    if(b[i]>=0x20) putchar(b[i]); else printf("\e(0%c\e(B",b[i]+0x60);
+    cx++;
+  }
+  return cy+(cx?1:0);
+}
+
 static void redraw_top(void) {
-  
+  uint32_t y=lastline;
+  int u=midrow+viewline1;
+  top_changed=0;
+  printf("\e[%d;%dH\e[0;%sm\e[1J\e[?7l",midrow,ttycols,colors[COLOR_BACKGROUND]);
+  if(!scrollback || !u) return;
+  while(u>0) {
+    u-=item_rows(scrolllines+y);
+    if(y==firstline || u<=0) break;
+    y=y?(y-1):nscrolllines-1;
+  }
+  while(u<midrow) {
+    printf("\e[%d;1H",(u>0?u:0)+1);
+    u+=item_show(scrolllines+y,midrow-u);
+    if(y++==lastline) break;
+  }
+  printf("\e[?7h");
 }
 
 static void redraw_middle(void) {
+  char f[256];
   const char*y=midformat;
-  printf("\e[%d;1H\e[0;%sm\e[2K",midrow+1,colors[COLOR_MIDLINE]);
-  
-  printf("\e[%d;%dH",midrow+2+entrycur/ttycols,entrycur%ttycols+1);
+  int c=0;
+  int n=0;
+  int k=0;
+  int s=1;
+  int i;
+  printf("\e[%d;1H\e[0;%sm\e[2K\e[?7l",midrow+1,colors[COLOR_MIDLINE]);
+  while(*y) switch(i=*y++) {
+    case '0' ... '9': n=10*n+i-'0'; break;
+    case '#': n=ttycols; break;
+    case '+': k+=s*n; s=1; n=0; break;
+    case '-': k+=s*n; s=-1; n=0; break;
+    case '_': putchar(' '); goto endnum;
+    case '|': printf("\e(0x\e(B"); break;
+    case '@': k+=s*n; printf("\e[%dG",k+1); goto endnum;
+    case 'A': printf("\e[0;%sm",colors[COLOR_MIDLINE_A]); break;
+    case 'B': printf("\e[0;%sm",colors[COLOR_MIDLINE_B]); break;
+    case 'E': putchar(iesclen?(*iesc&31)+'@':'-'); break;
+    case 'I': putchar(overwriting?'O':'I'); break;
+    case 'L': putchar(logfile?'L':'-'); break;
+    case 'X': printf("\e[0;%sm",colors[COLOR_MIDLINE]); break;
+    case '<': case '*': case '>':
+      if(!*y) break;
+      *f=0;
+      k+=s*n;
+      n=mid_field(*y++,f,k<255?k:255);
+      if(i=='<') printf("%-*.*s",k,k,f);
+      else if(i=='>') printf("%*.*s",k,k,f);
+      else if(k) printf("%*s",k,f);
+      else printf("%s",f);
+    endnum: n=k=0; s=1;
+  }
+  if(showcurtime && ttycols>6) {
+    time_t t=time(0);
+    struct tm r={};
+    localtime_r(&t,&r);
+    printf("\e[%dG\e[0;%sm%02d:%02d",ttycols-4,colors[COLOR_MIDLINE_TIME],r.tm_hour,r.tm_min);
+  }
+  printf("\e[?7h\e[%d;%dH",midrow+2+entrycur/ttycols,entrycur%ttycols+1);
 }
 
 static void redraw_bottom(void) {
@@ -213,14 +429,22 @@ static void redraw_bottom(void) {
       c=entry[k];
       if(k<entryprelen) {
         g=COLOR_ENTRY_PREFIX;
-        if(c=='/') q|=16; else if(c=='!') q|=32; else if(c==';') q|=64;
+        if(c=='/') q|=16; else if(c=='!') q|=32; else if(c=='\t') {
+          q|=64;
+          g1=0;
+          printf("\e[0;%sm\e(0`\e(B",colors[g]);
+          continue;
+        }
       } else switch(q) {
-        case 0: g=COLOR_COMMAND; if(c==' ') q++; break;
+        case 0: g=COLOR_COMMAND; if(c==' ') q++; goto pass;
         case 1: case 17: g=COLOR_TEXT; if(c==':' && k && entry[k-1]==' ') g=COLOR_COLON,q++; break;
         case 2: g=COLOR_TEXT; break;
-        case 16: g=COLOR_SLASH_COMMAND; if(c==' ') q++; break;
+        case 4: g=COLOR_PASSWORD; if(c==':' && entry[k-1]==' ') g=COLOR_COLON,q++; else if(c!=' ') c='*'; break;
+        case 5: g=COLOR_PASSWORD; c='*'; break;
+        case 16: g=COLOR_SLASH_COMMAND; if(c==' ') q++; goto pass;
         case 18: g=COLOR_TEXT; if(!c) q=1; break;
-        case 64: g=COLOR_SEMI_COMMAND; if(c==' ') q=17; break;
+        case 64: g=COLOR_TAB_COMMAND; if(c==' ') q=17; goto pass;
+        pass: if(c==' ' && k==entryprelen+4 && !memcmp(entry+entryprelen,"PASS",4)) q=4; break;
         default: g=COLOR_NORMAL;
       }
       if(c<0x20 || c>=0x7F) {
@@ -256,7 +480,24 @@ static void redraw_screen(void) {
 }
 
 static ssize_t sysecho_write(void*cookie,const char*buf,size_t size) {
-  
+  size_t z=size;
+  size_t s;
+  const char*p;
+  while(z) {
+    p=memchr(buf,'\n',z);
+    s=(z<2999-sysechocur?z:2999-sysechocur);
+    if(p && s>p-buf) s=p-buf;
+    memcpy(sysechobuf+sysechocur,buf,s);
+    sysechocur+=s;
+    if(p) {
+      log_send(SCRBACK_SYSTEM,0,sysechobuf,sysechocur);
+      buf=p+1;
+      z-=(s+1);
+      sysechocur=0;
+    } else {
+      break;
+    }
+  }
   return size;
 }
 
@@ -266,19 +507,24 @@ static inline void set_tty_poll(void) {
   epoll_ctl(epollfd,EPOLL_CTL_ADD,0,&ev);
 }
 
-static void cmd_C(int argc,char**argv) {
+DefineCommand(C) {
   
 }
 
-static void cmd_CD(int argc,char**argv) {
+DefineCommand(CD) {
   if(argc && chdir(argv[0])) fprintf(sysecho,"%m\n");
 }
 
-static void cmd_CH(int argc,char**argv) {
+DefineCommand(CH) {
   if(argc) snprintf(curchannel,256,"%s",argv[0]); else fprintf(sysecho,"%s\n",curchannel);
 }
 
-static void cmd_COARSETIME(int argc,char**argv) {
+DefineCommand(CLS) {
+  if(scrolllines) scrolllines->length=0;
+  firstline=lastline=0;
+}
+
+DefineCommand(COARSETIME) {
   if(argc && argv[0][0]) {
     if(argv[0][0]=='0') clockid=CLOCK_REALTIME;
     if(argv[0][0]=='1') clockid=CLOCK_REALTIME_COARSE;
@@ -287,7 +533,7 @@ static void cmd_COARSETIME(int argc,char**argv) {
   }
 }
 
-static void cmd_COLOR(int argc,char**argv) {
+DefineCommand(COLOR) {
   char*p;
   int n;
   if(argc) {
@@ -312,52 +558,49 @@ static void cmd_COLOR(int argc,char**argv) {
   }
 }
 
-static void cmd_CS(int argc,char**argv) {
+DefineCommand(CS) {
   
 }
 
-static void cmd_ECHO(int argc,char**argv) {
+DefineCommand(ECHO) {
   int i;
   for(i=0;i<argc;i++) fprintf(sysecho,"%s\n",argv[i]);
 }
 
-static void cmd_LOG(int argc,char**argv) {
+DefineCommand(ITEMTIME) {
+  if(argc && argv[0][0]>='0' && argv[0][0]<='3' && !argv[0][1]) showitemtime=argv[0][0]-'0';
+}
+
+static void start_log(FILE*f,int p) {
+  popened_logfile=p;
+  if(!(logfile=f)) {
+    fprintf(sysecho,"Cannot open log file: %m\n");
+  } else {
+    log_time('*');
+    fprintf(f,"LOGSTART %s:%s\n",bio?r_host:"",bio?r_port:"");
+  }
+}
+
+static void close_log(void) {
   if(logfile) {
     log_time('*');
     fprintf(logfile,"LOGSTOP\n");
     if(popened_logfile) pclose(logfile); else fclose(logfile);
     logfile=0;
   }
-  if(argc && argv[0][0]) {
-    logfile=fopen(argv[0],"a");
-    if(!logfile) {
-      fprintf(sysecho,"Cannot open log file: %m\n");
-    } else {
-      log_time('*');
-      fprintf(logfile,"LOGSTART\n");
-    }
-  }
 }
 
-static void cmd_LOGPIPE(int argc,char**argv) {
-  if(logfile) {
-    log_time('*');
-    fprintf(logfile,"LOGSTOP\n");
-    if(popened_logfile) pclose(logfile); else fclose(logfile);
-    logfile=0;
-  }
-  if(argc && argv[0][0]) {
-    logfile=popen(argv[0],"w");
-    if(!logfile) {
-      fprintf(sysecho,"Cannot open log file: %m\n");
-    } else {
-      log_time('*');
-      fprintf(logfile,"LOGSTART\n");
-    }
-  }
+DefineCommand(LOG) {
+  close_log();
+  if(argc && argv[0][0]) start_log(fopen(argv[0],"a"),0);
 }
 
-static void cmd_MAXENTRY(int argc,char**argv) {
+DefineCommand(LOGPIPE) {
+  close_log();
+  if(argc && argv[0][0]) start_log(popen(argv[0],"w"),0);
+}
+
+DefineCommand(MAXENTRY) {
   if(argc) {
     if(oldentry) return;
     maxentry=strtol(argv[0],0,10);
@@ -367,12 +610,16 @@ static void cmd_MAXENTRY(int argc,char**argv) {
     entry=calloc(1,maxentry+1);
     if(!entry) err(1,"Allocation failed");
     entrycur=entrylen=entryprelen=*entry=0;
+    if(argc>1) {
+      botrows=strtol(argv[1],0,10)?:2;
+      window_changed=1;
+    }
   } else {
     fprintf(sysecho,"%d\n",maxentry);
   }
 }
 
-static void cmd_MIDFORMAT(int argc,char**argv) {
+DefineCommand(MIDFORMAT) {
   if(argc) {
     snprintf(midformat,512,"%s",argv[0]);
   } else {
@@ -380,15 +627,36 @@ static void cmd_MIDFORMAT(int argc,char**argv) {
   }
 }
 
-static void cmd_Q(int argc,char**argv) {
+DefineCommand(MIDTIME) {
+  if(argc && (argv[0][0]&0xFE)==0x30) showcurtime=argv[0][0]&1;
+}
+
+DefineCommand(Q) {
   exit(argc?strtol(argv[0],0,0):0);
 }
 
-static void cmd_RAWTTY(int argc,char**argv) {
+DefineCommand(RAWTTY) {
   if(argc) fputs(argv[0],stdout);
 }
 
-static void cmd_WINCH(int argc,char**argv) {
+DefineCommand(SCROLLBACK) {
+  if(argc==2) {
+    scrollsize=strtoll(argv[0],0,10)?:scrollsize;
+    nscrolllines=strtoll(argv[1],0,10)?:nscrolllines;
+    free(scrollback);
+    free(scrolllines);
+    firstline=lastline=0;
+    scrollback=calloc(1,scrollsize);
+    scrolllines=calloc(sizeof(ScrollbackLine),nscrolllines);
+    if(!scrollback || !scrolllines) err(1,"Allocation failed");
+  } else if(!argc) {
+    fprintf(sysecho,"Scrollback: %llu bytes, %llu lines\n",(unsigned long long)scrollsize,(unsigned long long)nscrolllines);
+  } else {
+    fprintf(sysecho,"Wrong number of arguments\n");
+  }
+}
+
+DefineCommand(WINCH) {
   window_changed=1;
 }
 
@@ -398,21 +666,24 @@ static int command_compar(const void*a,const void*b) {
   return strcmp(x->name,y->name);
 }
 
+static int macro_compar(const void*a,const void*b) {
+  const MacroInfo*x=a;
+  const MacroInfo*y=b;
+  return strcmp(x->name,y->name);
+}
+
+static void read_config(const MacroInfo*mac,int argc,char**argv);
+
 static void exec_command(char*line,uint32_t len,uint8_t flag) {
   char*end=line+len;
   if(!len) return;
-  if(!(flag&COMMAND_AT)) {
-    
-  }
-  if(flag&COMMAND_BANG) {
-    system(line);
-  } else if(flag&COMMAND_SLASH) {
-    CommandInfo k={.name=line};
-    const CommandInfo*y=0;
+  if(!(flag&COMMAND_AT)) log_send(flag?SCRBACK_COMMAND:SCRBACK_LOG,flag,line,len);
+  if(flag&(COMMAND_SLASH|COMMAND_TAB)) {
     char*p;
     char*q;
     int argc=0;
     char*argv[64]={};
+    if(*line=='#') return;
     if(p=memchr(line,' ',len)) {
       *p++=0;
       for(;;) {
@@ -433,11 +704,26 @@ static void exec_command(char*line,uint32_t len,uint8_t flag) {
         p=q+1;
       }
     }
-    if(y=bsearch(&k,commands,ncommands,sizeof(CommandInfo),command_compar)) {
-      y->call(argc,argv);
-    } else {
-      fprintf(sysecho,"Unknown command: /%s\n",k.name);
+    if(flag&COMMAND_SLASH) {
+      CommandInfo k={.name=line};
+      const CommandInfo*y=0;
+      if(y=bsearch(&k,commands,ncommands,sizeof(CommandInfo),command_compar)) {
+        y->call(argc,argv);
+      } else {
+        fprintf(sysecho,"Unknown command: /%s\n",k.name);
+      }
     }
+    if(flag&COMMAND_TAB) {
+      MacroInfo k={.name=line};
+      const MacroInfo*y=0;
+      if(y=bsearch(&k,macros,nmacros,sizeof(MacroInfo),macro_compar)) {
+        read_config(y,argc,argv);
+      } else {
+        fprintf(sysecho,"Undefined macro: %s\n",k.name);
+      }
+    }
+  } else if(flag&COMMAND_BANG) {
+    system(line);
   } else if(bio) {
     
   } else {
@@ -445,17 +731,83 @@ static void exec_command(char*line,uint32_t len,uint8_t flag) {
   }
 }
 
-static void load_config(void) {
+static void read_config(const MacroInfo*mac,int argc,char**argv) {
+  MacroInfo mi={};
+  uint8_t com=0;
   char line[3000]={};
-  int c;
-  rewind(configfile);
-  
+  int b=0;
+  int c,i;
+  char s=0;
+  if(mac) fseek(configfile,mac->offset,SEEK_SET);
+  m0: while((c=fgetc(configfile))>0) switch(c) {
+    case '\t': c=' '; if(s) goto normal; break;
+    case '\r': /* ignore */ break;
+    case '\n':
+      if(!s) break;
+      line[b]=0;
+      exec_command(line,b,com);
+      s=0; com=0; b=0;
+      break;
+    case ' ': if(s) { s=2; goto normal; } break;
+    case '/': if(s) goto normal; com|=COMMAND_SLASH; break;
+    case '@': if(s) goto normal; com|=COMMAND_AT; break;
+    case '!': if(s) goto normal; com|=COMMAND_BANG; break;
+    case '#': if(!s) com|=COMMAND_SLASH; goto normal;
+    case '^':
+      switch(c=fgetc(configfile)) {
+        case 0x40 ... 0x4F: c&=0x1F; goto normal;
+        case '?': c=0x7F; goto normal;
+        case '-': c='^'; goto normal;
+        case '.': s=1; break;
+        case ',': s=2; break;
+        case '0' ... '9': case 'a' ... 'f':
+          c-=(c>'9'?'a'-10:'0');
+          i=fgetc(configfile);
+          i-=(i>'9'?'a'-10:'0');
+          c=(c<<4)+i;
+          goto normal;
+        case '#':
+          for(i=0;curchannel[i] && b<2999;i++) line[b++]=curchannel[i];
+          s=1; break;
+        case '$':
+          c=fgetc(configfile);
+          if(c>='0' && c<='9' && b<2998 && c<argc+'0') {
+            i=snprintf(line+b,2999-b,"%s",argv[c-'0']);
+            if(b+i>0 && b+i<2999) b+=i;
+          }
+          break;
+        case ';': com|=COMMAND_TAB; break;
+      }
+      break;
+    case '%': if(s) goto normal; if(mac) return; goto m1;
+    case 'a' ... 'z': if(s<2) c+='A'-'a'; goto normal;
+    default: normal: if(b<2999) line[b++]=c; if(!s) s=1;
+  } return;
+  m1: while((c=fgetc(configfile))>0) switch(c) {
+    case '\n':
+      line[b]=0;
+      mi.name=strdup(line);
+      mi.offset=ftell(configfile);
+      macros=realloc(macros,(nmacros+1)*sizeof(MacroInfo));
+      if(!mi.name || !macros) err(1,"Allocation failed");
+      macros[nmacros++]=mi;
+      s=0; b=0;
+      goto m2;
+    case 'a' ... 'z': c+='A'-'a'; // fall through
+    case 'A' ... 'Z': case '0' ... '9': case '-': case '_': case '.': case '+':
+      if(b<2999) line[b++]=c;
+  } return;
+  m2: while((c=fgetc(configfile))>0) switch(c) {
+    case '\n': s=0; break;
+    case '%': if(!s) goto m1; break;
+    default: if(c>0x20) s=1;
+  } return;
 }
 
 static void process_esc(void) {
   if(!iesclen) return;
   if(*iesc==0x1B) {
-    if(iesc[1]!='[') goto no;
+    if(iesc[1]!='[' && iesc[1]!='O') goto no;
     if(iesclen>3 && iesc[2]=='3' && iesc[3]=='~') {
       // Delete
       if(entrycur!=entrylen) {
@@ -480,7 +832,7 @@ static void process_esc(void) {
     } else if(iesclen>3 && iesc[2]=='1' && iesc[3]=='~') {
       // Home
       entrycur=entryprelen;
-    } else if(iesclen>3 && iesc[2]=='2' && iesc[3]=='~') {
+    } else if(iesclen>3 && iesc[2]=='4' && iesc[3]=='~') {
       // End
       entrycur=entrylen;
     } else {
@@ -507,25 +859,30 @@ static void process_key(uint8_t c) {
       }
       entrycur--; entrylen--;
       break;
+    case 0x09:
+      iesclen=0;
+      if(entrycur==entryprelen && entrycur==entrylen) goto tab;
+      break;
     case 0x0C: iesclen=0; window_changed=1; break;
     case 0x0D:
       entry[entrylen]=0;
       if(entrylen) {
         int i,j,k;
-        for(i=j=0;i<entryprelen;i++) j|=(entry[i]=='/'?COMMAND_SLASH:entry[i]=='@'?COMMAND_AT:entry[i]=='!'?COMMAND_BANG:entry[i]==';'?COMMAND_SEMI:0);
+        for(i=j=0;i<entryprelen;i++) j|=(entry[i]=='/'?COMMAND_SLASH:entry[i]=='@'?COMMAND_AT:entry[i]=='!'?COMMAND_BANG:entry[i]=='\t'?COMMAND_TAB:0);
         i=entryprelen; k=entrylen;
         entrycur=entrylen=entryprelen=0;
         exec_command(entry+i,k-i,j);
       }
       break;
+    case 0x15: iesclen=0; entrycur=entrylen=entryprelen=0; break;
     case 0x16: case 0x1B: *iesc=c; iesclen=1; break;
-    case 0x1A: raise(SIGSTOP); break;
+    case 0x1A: raise(SIGTSTP); break;
     case 0x20 ... 0x7E:
       if(!iesclen) {
         if(entrycur<entryprelen) entrycur=entryprelen;
         if(entrycur==entryprelen && entrycur==entrylen && !memchr(entry,'!',entryprelen)) {
-          if(c=='/' || c=='@' || c=='!' || c==';') {
-            if(!memchr(entry,c,entryprelen)) {
+          if(c=='/' || c=='@' || c=='!') {
+            tab: if(!memchr(entry,c,entryprelen)) {
               entry[entrylen++]=c;
               entryprelen++; entrycur=entrylen;
             }
@@ -561,12 +918,14 @@ static void process_key(uint8_t c) {
 int main(int argc,char**argv) {
   int i,j;
   int fd[2];
-  while((i=getopt(argc,argv,"+c:n"))>0) switch(i) {
+  j=0;
+  while((i=getopt(argc,argv,"+c:dn"))>0) switch(i) {
     case 'c':
       if(configfile) errx(1,"Configuration file is already specified");
       configfile=fopen(optarg,"r");
       if(!configfile) err(1,"Cannot open configuration file");
       break;
+    case 'd': use_debug=1; break;
     case 'n': noconfig=1; break;
     default: return 1;
   }
@@ -604,6 +963,9 @@ int main(int argc,char**argv) {
         if(WIFSIGNALED(j)) i=9;
         if(WIFEXITED(j)) i=WEXITSTATUS(j);
         break;
+      } else if(child_status==3) {
+        waitpid(childpid,&j,WCONTINUED);
+        use_debug=0;
       }
     }
   } else {
@@ -615,14 +977,24 @@ int main(int argc,char**argv) {
     close(fd[1]);
     read(fd[0],fd+1,1);
     close(fd[0]);
+    if(use_debug) {
+      printf("\e[m\n ### PID=%lu PPID=%lu ###",(unsigned long)getpid(),(unsigned long)getppid());
+      fflush(stdout);
+      raise(SIGSTOP);
+    }
     set_tty_poll();
-    if(!noconfig) load_config();
-    entry=calloc(1,maxentry+1);
-    scrollback=calloc(1,scrollsize+1);
-    scrolllines=calloc(sizeof(ScrollbackLine),nscrolllines+1);
-    if(!entry || !scrollback || !nscrolllines) err(1,"Allocation failed");
     sysecho=fopencookie(0,"w",(cookie_io_functions_t){.write=sysecho_write});
     if(!sysecho) err(1,"Allocation failed");
+    setlinebuf(sysecho);
+    if(!noconfig) {
+      rewind(configfile);
+      read_config(0,argc,argv);
+      if(nmacros>1) qsort(macros,nmacros,sizeof(MacroInfo),macro_compar);
+    }
+    if(!entry) entry=calloc(1,maxentry+1);
+    if(!scrollback) scrollback=calloc(1,scrollsize+1);
+    if(!scrolllines) scrolllines=calloc(sizeof(ScrollbackLine),nscrolllines+1);
+    if(!entry || !scrollback || !scrolllines) err(1,"Allocation failed");
     redraw_screen();
     fflush(stdout);
     while((i=epoll_wait(epollfd,&epollev,1,showcurtime?10000:-1))>=0 || errno==EINTR) {
@@ -637,7 +1009,10 @@ int main(int argc,char**argv) {
         free(oldentry);
         oldentry=0;
       }
-      if(!window_changed) redraw_middle();
+      if(!window_changed) {
+        if(top_changed) redraw_top();
+        redraw_middle();
+      }
       while(window_changed) redraw_screen();
       fflush(stdout);
     }
