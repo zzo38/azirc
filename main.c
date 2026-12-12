@@ -1,5 +1,5 @@
 #if 0
-gcc -g -O0 -o ~/bin/azirc main.c -lssl -lpcre2-8
+gcc -g -O0 -o ~/bin/azirc main.c -lssl -lcrypto -lpcre2-8
 exit
 #endif
 
@@ -41,6 +41,7 @@ typedef struct {
 
 typedef struct {
   pcre2_code*pattern;
+  char name[8];
   uint8_t kind,group;
 } FilterInfo;
 
@@ -99,6 +100,16 @@ enum {
   NCOLORS
 };
 
+enum {
+  EVENT_TTY,
+  EVENT_CLIENT,
+};
+
+enum {RETRY_NONE,RETRY_CONNECT,RETRY_WRITE};
+
+#define READBUFSIZE 10000
+#define WRITEBUFSIZE 12000
+
 static struct termios orig_setup_tty;
 static volatile char window_changed=1;
 static volatile char child_status=0;
@@ -134,7 +145,7 @@ static clockid_t clockid=CLOCK_REALTIME;
 static char inbuf[128];
 static char overwriting=0;
 static uint8_t*scrollback;
-static uint32_t scrollsize=1000000;
+static uint32_t scrollsize=3000000;
 static ScrollbackLine*scrolllines;
 static uint32_t nscrolllines=256;
 static uint32_t firstline,lastline,viewline;
@@ -149,6 +160,14 @@ static char scroll_lock=0;
 static char top_changed=0;
 static char lastdate[8];
 static char use_debug=0;
+static char connstatus=0;
+static char doretry=0;
+static char readbuf[READBUFSIZE+2]; // add space for CRLF
+static size_t readbufcur=0;
+static char writebuf[WRITEBUFSIZE+2];
+static size_t writebufcur=0;
+static FilterInfo*filters;
+static uint16_t nfilters;
 
 static char*colors[NCOLORS]={
   [COLOR_BACKGROUND]="40;37",
@@ -188,7 +207,6 @@ static const int ncommands=0
 #undef X
 ;
 #define DefineCommand(x) static typeof(cmd_##x(0,0)) cmd_##x(int argc,char**argv)
-// where typeof(cmd_##x(0,0)) is always void
 
 static void chld_act_function(int sig,siginfo_t*info,void*ucon) {
   if(info->si_code==CLD_STOPPED) child_status=(use_debug?3:1); else if(info->si_code!=CLD_CONTINUED) child_status=2;
@@ -208,6 +226,8 @@ static const struct sigaction winch_act={
   .sa_flags=SA_RESTART,
 };
 
+static void send_line(const char*in,size_t len);
+
 static void log_time(char c) {
   struct timespec x={};
   if(logfile) {
@@ -219,7 +239,7 @@ static void log_time(char c) {
 static void log_send(uint8_t kind,uint8_t command,char*data,size_t len) {
   time_t t=time(0);
   struct tm r={};
-  ScrollbackLine v={.kind=kind,.command=command,.length=len};
+  ScrollbackLine v={.kind=kind,.command=command,.offset=0,.length=len};
   ScrollbackLine*w;
   //TODO: filters
   if(((kind&SCRBACK_LOG) || (!scrollback || (kind&SCRBACK_SYSTEM))) && logfile) {
@@ -231,20 +251,16 @@ static void log_send(uint8_t kind,uint8_t command,char*data,size_t len) {
   localtime_r(&t,&r);
   snprintf(v.date,16,"%04d%02d%02d%02d%02d%02d",r.tm_year+1900,r.tm_mon+1,r.tm_mday,r.tm_hour,r.tm_min,r.tm_sec);
   if(v.length>scrollsize) v.length=scrollsize;
-  if(firstline!=lastline || scrolllines[firstline].length) {
+  if(scrolllines[lastline].length) {
     v.offset=scrolllines[lastline].offset+scrolllines[lastline].length;
     if(++lastline==nscrolllines) lastline=0;
-    if(v.offset+v.length>scrollsize) {
-      v.offset=0;
-      while(firstline!=lastline && scrolllines[firstline].offset<v.length) {
-        if(++firstline==nscrolllines) firstline=0;
-      }
-    } else {
-      while(firstline!=lastline && (w=scrolllines+firstline) &&
-       ((w->offset>=v.offset && w->offset<v.offset+v.length) || (v.offset>=w->offset && v.offset<w->offset+w->length))) {
-        if(++firstline==nscrolllines) firstline=0;
-      }
-      if(firstline==lastline) v.offset=0;
+    if(v.offset+v.length>scrollsize) v.offset=0;
+    if(firstline==lastline && ++firstline==nscrolllines) firstline=0;
+    try_again:
+    w=scrolllines+firstline;
+    if((w->offset>=v.offset && w->offset<v.offset+v.length) || (v.offset>=w->offset && v.offset<w->offset+w->length)) {
+      if(++firstline==nscrolllines) firstline=0;
+      if(firstline==lastline) v.offset=0; else goto try_again;
     }
     scrolllines[firstline].kind|=SCRBACK_DAYGROUP;
   }
@@ -267,25 +283,9 @@ static void set_tty(void) {
   fflush(stdout);
 }
 
-static int mid_field(char id,char*f,int m) {
-  int n;
-  switch(id) {
-    case 'E':
-      for(n=0;n<iesclen;n++) f[n]=(iesc[n]&0xFF)<=0x20?(iesc[n]|0x40):(iesc[n]&0xFF)>=0x7F?'?':iesc[n];
-      f[iesclen]=0;
-      break;
-    case 'H': if(bio) snprintf(f,256,"%s:%s",r_host,r_port); break;
-    case 'c': snprintf(f,256,"%d",ttycols); break;
-    case 'h': if(bio) strcpy(f,r_host); break;
-    case 'n': if(bio) strcpy(f,r_port); break;
-    case 'r': snprintf(f,256,"%d",ttyrows); break;
-  }
-}
-
 static inline int item_rows(const ScrollbackLine*x) {
   int n=x->length+"\x00\x09\x0F\x09"[showitemtime]+__builtin_popcount(x->command);
   if((x->kind&SCRBACK_EXCLUDE) || !x->length) return 0;
-  if(x->kind&SCRBACK_PASSWORD) return ((x->kind&SCRBACK_DAYGROUP) && showitemtime==ITEMTIME_DAYGROUP)?2:1;
   if((x->kind&SCRBACK_MARKED) && !showitemtime) n++;
   if(!(x->kind&0x4B)) n++;
   return (n<0?0:(n+ttycols-2)/(ttycols-1)?:1)+((x->kind&SCRBACK_DAYGROUP)&&showitemtime==3?1:0);
@@ -319,7 +319,7 @@ static inline int item_show(const ScrollbackLine*x,int ma) {
   if(x->command&COMMAND_SLASH) b[n]='/',bc[n]=COLOR_ENTRY_PREFIX,sc=COLOR_SLASH_COMMAND,++n,s=2;
   if(x->command&COMMAND_BANG) b[n]='!',bc[n]=COLOR_ENTRY_PREFIX,sc=COLOR_TEXT,++n,s=1;
   if(!(x->kind&0x4B)) b[n]='>',bc[n]=COLOR_OWN_PREFIX,sc=COLOR_COMMAND,++n,s=4;
-  if(!s && *d==':') sc=COLOR_NAME,s=3;
+  if(s==4 && *d==':') sc=COLOR_NAME,s=3;
   for(k=0;k<x->length && n<0x8000;k++) {
     b[n]=i=d[k]; bc[n]=sc;
     if(i&~0x7F) b[n]='$',bc[n]=COLOR_CONTROL_CHAR;
@@ -331,8 +331,9 @@ static inline int item_show(const ScrollbackLine*x,int ma) {
       case 2: if(i==' ') bc[n]=COLOR_NORMAL,sc=COLOR_TEXT,s=0; break;
       case 3: if(i==' ') bc[n]=COLOR_NORMAL,sc=COLOR_COMMAND,s=4; break;
       case 4: if(i==' ') bc[n]=COLOR_NORMAL,sc=COLOR_TEXT; else if(i==':') bc[n]=COLOR_COLON,s=-1; else s=5; break;
-      case 5: if(i==' ') s=4; break;
+      case 5: if(i==' ') bc[n]=COLOR_NORMAL,sc=COLOR_TEXT,s=4; break;
     }
+    if((x->kind&SCRBACK_PASSWORD) && bc[n]==COLOR_TEXT) bc[n]=COLOR_PASSWORD;
     ++n;
   }
   sc=-1;
@@ -364,8 +365,24 @@ static void redraw_top(void) {
     printf("\e[%d;1H",(u>0?u:0)+1);
     u+=item_show(scrolllines+y,midrow-u);
     if(y++==lastline) break;
+    if(y==nscrolllines) y=0;
   }
   printf("\e[?7h");
+}
+
+static int mid_field(char id,char*f,int m) {
+  int n;
+  switch(id) {
+    case 'E':
+      for(n=0;n<iesclen;n++) f[n]=(iesc[n]&0xFF)<=0x20?(iesc[n]|0x40):(iesc[n]&0xFF)>=0x7F?'?':iesc[n];
+      f[iesclen]=0;
+      break;
+    case 'H': if(bio) snprintf(f,256,"%s:%s",r_host,r_port); break;
+    case 'c': snprintf(f,256,"%d",ttycols); break;
+    case 'h': if(bio) strcpy(f,r_host); break;
+    case 'n': if(bio) strcpy(f,r_port); break;
+    case 'r': snprintf(f,256,"%d",ttyrows); break;
+  }
 }
 
 static void redraw_middle(void) {
@@ -387,9 +404,11 @@ static void redraw_middle(void) {
     case '@': k+=s*n; printf("\e[%dG",k+1); goto endnum;
     case 'A': printf("\e[0;%sm",colors[COLOR_MIDLINE_A]); break;
     case 'B': printf("\e[0;%sm",colors[COLOR_MIDLINE_B]); break;
+    case 'C': putchar(bio?(connstatus?:'?'):'-'); break;
     case 'E': putchar(iesclen?(*iesc&31)+'@':'-'); break;
     case 'I': putchar(overwriting?'O':'I'); break;
     case 'L': putchar(logfile?'L':'-'); break;
+    case 'R': putchar(doretry?'r':' '); break;
     case 'X': printf("\e[0;%sm",colors[COLOR_MIDLINE]); break;
     case '<': case '*': case '>':
       if(!*y) break;
@@ -490,7 +509,7 @@ static ssize_t sysecho_write(void*cookie,const char*buf,size_t size) {
     memcpy(sysechobuf+sysechocur,buf,s);
     sysechocur+=s;
     if(p) {
-      log_send(SCRBACK_SYSTEM,0,sysechobuf,sysechocur);
+      log_send(SCRBACK_SYSTEM|(*sysechobuf=='*'?SCRBACK_LOG:0),0,sysechobuf,sysechocur);
       buf=p+1;
       z-=(s+1);
       sysechocur=0;
@@ -502,13 +521,52 @@ static ssize_t sysecho_write(void*cookie,const char*buf,size_t size) {
 }
 
 static inline void set_tty_poll(void) {
-  struct epoll_event ev={.events=EPOLLIN|EPOLLRDHUP};
-  ev.data.fd=0;
+  struct epoll_event ev={.events=EPOLLIN|EPOLLRDHUP,.data.u32=EVENT_TTY};
   epoll_ctl(epollfd,EPOLL_CTL_ADD,0,&ev);
 }
 
+static void disconnect(void) {
+  doretry=RETRY_NONE;
+  connstatus=0;
+  epoll_ctl(epollfd,EPOLL_CTL_DEL,BIO_get_fd(bio,0),0);
+  BIO_free_all(bio);
+  bio=0;
+}
+
+static void cancel_io(void) {
+  if(doretry) fprintf(sysecho,"Canceled\n");
+  switch(doretry) {
+    case RETRY_CONNECT: disconnect(); break;
+  }
+  doretry=RETRY_NONE;
+}
+
 DefineCommand(C) {
-  
+  struct epoll_event ev={.events=EPOLLIN|EPOLLRDHUP,.data.u32=EVENT_CLIENT};
+  disconnect();
+  snprintf(r_host,256,"%s",argc?argv[0]:"127.0.0.1");
+  snprintf(r_port,16,"%s",argc>1?argv[1]:"194");
+  bio=BIO_new_connect(r_host);
+  if(!bio) {
+    fprintf(sysecho,"Cannot allocate BIO\n");
+    return;
+  }
+  BIO_set_conn_port(bio,r_port);
+  BIO_set_nbio(bio,1);
+  if(BIO_do_connect(bio)==1) {
+    epoll_ctl(epollfd,EPOLL_CTL_ADD,BIO_get_fd(bio,0),&ev);
+    fprintf(sysecho,"* Connected to %s:%s\n",r_host,r_port);
+    connstatus='C';
+  } else if(BIO_should_retry(bio)) {
+    ev.events=EPOLLOUT|EPOLLONESHOT;
+    epoll_ctl(epollfd,EPOLL_CTL_ADD,BIO_get_fd(bio,0),&ev);
+    fprintf(sysecho,"* Trying to connect to %s:%s ...\n",r_host,r_port);
+    connstatus='c';
+    doretry=RETRY_CONNECT;
+  } else {
+    fprintf(sysecho,"* Cannot connect to %s:%s\n",r_host,r_port);
+    disconnect();
+  }
 }
 
 DefineCommand(CD) {
@@ -560,6 +618,10 @@ DefineCommand(COLOR) {
 
 DefineCommand(CS) {
   
+}
+
+DefineCommand(DIS) {
+  disconnect();
 }
 
 DefineCommand(ECHO) {
@@ -640,6 +702,8 @@ DefineCommand(RAWTTY) {
 }
 
 DefineCommand(SCROLLBACK) {
+  uint32_t t;
+  ScrollbackLine*w;
   if(argc==2) {
     scrollsize=strtoll(argv[0],0,10)?:scrollsize;
     nscrolllines=strtoll(argv[1],0,10)?:nscrolllines;
@@ -649,6 +713,13 @@ DefineCommand(SCROLLBACK) {
     scrollback=calloc(1,scrollsize);
     scrolllines=calloc(sizeof(ScrollbackLine),nscrolllines);
     if(!scrollback || !scrolllines) err(1,"Allocation failed");
+  } else if(argc==1 && argv[0][0]==31 && !argv[0][1] && logfile && scrolllines) {
+    for(t=0;t<nscrolllines;t++) {
+      w=scrolllines+t;
+      fprintf(logfile,"(%llu) offset=%llu length=%llu kind=0x%02X command=0x%02X date=%14.14s %c%c%c\n",(unsigned long long)t
+       ,(unsigned long long)w->offset,(unsigned long long)w->length,w->kind,w->command,w->date
+       ,(t==firstline?'F':'-'),(t==lastline?'L':'-'),(t==viewline?'V':'-'));
+    }
   } else if(!argc) {
     fprintf(sysecho,"Scrollback: %llu bytes, %llu lines\n",(unsigned long long)scrollsize,(unsigned long long)nscrolllines);
   } else {
@@ -658,6 +729,92 @@ DefineCommand(SCROLLBACK) {
 
 DefineCommand(WINCH) {
   window_changed=1;
+}
+
+static void do_read_from_server(void) {
+  size_t s=0;
+  char*p;
+  again:
+  if(readbufcur>READBUFSIZE) {
+    disconnect();
+    fprintf(sysecho,"* Received too long line from server\n");
+    return;
+  }
+  if(BIO_read_ex(bio,readbuf+readbufcur,READBUFSIZE+2-readbufcur,&s)==1) {
+    if(!s) return;
+    if(s<0 || s>READBUFSIZE+2-readbufcur) errx(1,"Confusion");
+    p=memchr(readbuf+readbufcur,'\n',s);
+    readbufcur+=s;
+    if(p) {
+      do {
+        *p=0; s=p-readbuf;
+        if(s && p[-1]=='\r') p[-1]=0,s--;
+        log_send(SCRBACK_REMOTE,0,readbuf,s);
+        memmove(readbuf,p+1,(readbuf+readbufcur)-(p+1));
+        readbufcur-=((p+1)-readbuf);
+      } while(p=memchr(readbuf,'\n',readbufcur));
+      goto again;
+    }
+  }
+}
+
+static void do_write_to_server(void) {
+  struct epoll_event ev={.data.u32=EVENT_CLIENT};
+  size_t s;
+  again:
+  if(!writebufcur) {
+    doretry=RETRY_NONE;
+    ev.events=EPOLLIN|EPOLLRDHUP;
+    epoll_ctl(epollfd,EPOLL_CTL_MOD,BIO_get_fd(bio,0),&ev);
+    return;
+  }
+  s=0;
+  if(BIO_write_ex(bio,writebuf,writebufcur,&s)==1) {
+    if(s<0 || s>writebufcur) errx(1,"Confusion");
+    memmove(writebuf,writebuf+s,writebufcur-=s);
+    if(s) goto again;
+  } else if(BIO_should_retry(bio)) {
+    doretry=RETRY_WRITE;
+    ev.events=EPOLLIN|EPOLLOUT|EPOLLRDHUP;
+    epoll_ctl(epollfd,EPOLL_CTL_MOD,BIO_get_fd(bio,0),&ev);
+  } else {
+    disconnect();
+    fprintf(sysecho,"* Error writing to connection\n");
+  }
+}
+
+static void send_line(const char*in,size_t len) {
+  if(!bio || (!len && doretry!=RETRY_WRITE)) return;
+  if(writebufcur+len>WRITEBUFSIZE) {
+    do_write_to_server();
+    if(writebufcur+len>WRITEBUFSIZE) {
+      fprintf(sysecho,"* Write buffer overflow; cannot send\n");
+      return;
+    }
+  }
+  memcpy(writebuf+writebufcur,in,len);
+  writebufcur+=len;
+  writebuf[writebufcur++]='\r';
+  writebuf[writebufcur++]='\n';
+  do_write_to_server();
+}
+
+static void do_retry_connect(void) {
+  struct epoll_event ev={.events=EPOLLIN|EPOLLRDHUP,.data.u32=EVENT_CLIENT};
+  socklen_t t=sizeof(int);
+  int v=-1;
+  // Using BIO_do_connect immediately can cause it to get stuck
+  if(getsockopt(BIO_get_fd(bio,0),SOL_SOCKET,SO_ERROR,&v,&t) || v) {
+    fprintf(sysecho,"* Cannot connect\n");
+    disconnect();
+  } else if(BIO_do_connect(bio)==1) {
+    epoll_ctl(epollfd,EPOLL_CTL_MOD,BIO_get_fd(bio,0),&ev);
+    fprintf(sysecho,"* Connected\n");
+    connstatus='C';
+  } else {
+    fprintf(sysecho,"* Cannot connect.\n");
+    disconnect();
+  }
 }
 
 static int command_compar(const void*a,const void*b) {
@@ -677,7 +834,10 @@ static void read_config(const MacroInfo*mac,int argc,char**argv);
 static void exec_command(char*line,uint32_t len,uint8_t flag) {
   char*end=line+len;
   if(!len) return;
-  if(!(flag&COMMAND_AT)) log_send(flag?SCRBACK_COMMAND:SCRBACK_LOG,flag,line,len);
+  if(!(flag&COMMAND_AT)) {
+    if(len>4 && !memcmp(line,"PASS ",5)) log_send(SCRBACK_PASSWORD|(flag?SCRBACK_COMMAND:0),flag,"PASS *****",10);
+    else log_send(flag?SCRBACK_COMMAND:SCRBACK_LOG,flag,line,len);
+  }
   if(flag&(COMMAND_SLASH|COMMAND_TAB)) {
     char*p;
     char*q;
@@ -725,7 +885,7 @@ static void exec_command(char*line,uint32_t len,uint8_t flag) {
   } else if(flag&COMMAND_BANG) {
     system(line);
   } else if(bio) {
-    
+    send_line(line,len);
   } else {
     fprintf(sysecho,"Not connected\n");
   }
@@ -755,7 +915,7 @@ static void read_config(const MacroInfo*mac,int argc,char**argv) {
     case '#': if(!s) com|=COMMAND_SLASH; goto normal;
     case '^':
       switch(c=fgetc(configfile)) {
-        case 0x40 ... 0x4F: c&=0x1F; goto normal;
+        case 0x40 ... 0x5F: c&=0x1F; goto normal;
         case '?': c=0x7F; goto normal;
         case '-': c='^'; goto normal;
         case '.': s=1; break;
@@ -776,7 +936,7 @@ static void read_config(const MacroInfo*mac,int argc,char**argv) {
             if(b+i>0 && b+i<2999) b+=i;
           }
           break;
-        case ';': com|=COMMAND_TAB; break;
+        case '%': com|=COMMAND_TAB; break;
       }
       break;
     case '%': if(s) goto normal; if(mac) return; goto m1;
@@ -866,6 +1026,7 @@ static void process_key(uint8_t c) {
     case 0x0C: iesclen=0; window_changed=1; break;
     case 0x0D:
       entry[entrylen]=0;
+      if((!entryprelen || (entryprelen==1 && *entry=='@')) && doretry) goto bell;
       if(entrylen) {
         int i,j,k;
         for(i=j=0;i<entryprelen;i++) j|=(entry[i]=='/'?COMMAND_SLASH:entry[i]=='@'?COMMAND_AT:entry[i]=='!'?COMMAND_BANG:entry[i]=='\t'?COMMAND_TAB:0);
@@ -876,6 +1037,7 @@ static void process_key(uint8_t c) {
       break;
     case 0x15: iesclen=0; entrycur=entrylen=entryprelen=0; break;
     case 0x16: case 0x1B: *iesc=c; iesclen=1; break;
+    case 0x18: iesclen=0; cancel_io(); break;
     case 0x1A: raise(SIGTSTP); break;
     case 0x20 ... 0x7E:
       if(!iesclen) {
@@ -895,6 +1057,11 @@ static void process_key(uint8_t c) {
           }
         }
         if(c>='a' && c<='z' && (entrycur==entryprelen || entry[entrycur]!=':') && !memchr(entry,' ',entrycur) && !memchr(entry,'!',entryprelen)) c+='A'-'a';
+        if(c==' ' && !entrycur && !entrylen) {
+          if(!*curchannel || !bio) goto bell;
+          entrycur=entrylen=snprintf(entry,maxentry,"PRIVMSG %s :",curchannel);
+          break;
+        }
         literal:
         if(entrycur==entrylen && entrycur<maxentry) {
           entry[entrycur++]=c; entrylen++;
@@ -964,7 +1131,6 @@ int main(int argc,char**argv) {
         if(WIFEXITED(j)) i=WEXITSTATUS(j);
         break;
       } else if(child_status==3) {
-        waitpid(childpid,&j,WCONTINUED);
         use_debug=0;
       }
     }
@@ -998,11 +1164,24 @@ int main(int argc,char**argv) {
     redraw_screen();
     fflush(stdout);
     while((i=epoll_wait(epollfd,&epollev,1,showcurtime?10000:-1))>=0 || errno==EINTR) {
-      if(i>0) switch(epollev.data.fd) {
-        case 0:
+      if(i>0) switch(epollev.data.u32) {
+        case EVENT_TTY:
           j=read(0,inbuf,128);
           for(i=0;i<j;i++) process_key(inbuf[i]);
           if(!window_changed) redraw_bottom();
+          break;
+        case EVENT_CLIENT:
+          if((epollev.events&(EPOLLOUT|EPOLLERR|EPOLLHUP)) && doretry==RETRY_CONNECT) {
+            doretry=RETRY_NONE;
+            do_retry_connect();
+            break;
+          }
+          if((epollev.events&EPOLLOUT) && doretry==RETRY_WRITE) do_write_to_server();
+          if(epollev.events&EPOLLIN) do_read_from_server();
+          if(epollev.events&EPOLLRDHUP) {
+            fprintf(sysecho,"Connection lost\n");
+            disconnect();
+          }
           break;
       }
       if(oldentry) {
