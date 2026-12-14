@@ -1,0 +1,63 @@
+Possible goals:
+
+* Option to switch which version of the internet you are using.
+
+* Optional TLS, including (possibly passworded) client certificates (self
+signed or chains), and customizing validation of server certificates.
+
+* Connect to UNIX sockets.
+
+* SASL authentication.
+
+* Support character sets other than ASCII (including ISO 2022).
+
+* Improved scrolling and history.
+
+* More features available with filters.
+
+* Log viewing function.
+
+* Search function, within the scrollback buffer, history, and log files.
+
+* Alternate views.
+
+* Customizable keyboard macros.
+
+* Time-based triggers.
+
+* Proxy mode that you can connect this or other IRC client.
+
+* Plug-ins by dynamic libraries.
+
+* Flood protections.
+
+* Scroll marker line (to find where you have read up to).
+
+* Calculations in filters, macros, and status display.
+
+* A few IRCv3 features (but many are not intended to be added).
+
+* Use of external editors.
+
+Probably non-goals:
+
+* Handling URLs.
+
+* Touch-screen-based UI.
+
+* Graphical emoticons.
+
+* Display colours specified in messages.
+
+* Automatic updates.
+
+* Indicate that users (yourself or others) are typing a message.
+
+* Built-in DCC file sharing and other DCC functions (although a separate
+program might be added for this purpose).
+
+* Forcing the use of TLS (including with stuff like HSTS).
+
+* Support 256-colors and true-colours terminals.
+
+(The order of the lists has no significance.)

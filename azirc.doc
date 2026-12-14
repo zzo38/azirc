@@ -1,0 +1,458 @@
+
+=== Switches ===
+
+-c causes it to use a specified configuration file instead of the default.
+
+-d is used for debugging (but is not always needed for debugging).
+
+-n disables the configuration file.
+
+Any additional arguments will be used by the configuration file.
+
+
+=== User interface ===
+
+The display consists of three windows:
+
+* The top window displays commands and system messages sent and received.
+If you enter a command starting with @ then the display is suppressed, but
+any results of the command (if any) will still be displayed.
+
+* The middle line displays status information (use /MIDFORMAT and /MIDTIME
+to control what information is displayed).
+
+* The bottom window contains the text entry that you will be writing. You
+can fill it in by typing and then push RETURN to send. You can also use the
+keyboard commands mentioned below.
+
+The user interface is operated by the keyboard and in addition to text
+entry, you can use the following key combinations:
+
+^C appends the current channel name.
+
+^I or TAB at the beginning of a line is used for a macro invocation.
+
+^L is the same as the /WINCH command but does not add it to the top window
+and does not affect the currently editing line.
+
+^M or RETURN will submit the current entry and clear the entry.
+
+^N recalls the next history item (which is only valid if ^P has previously
+been used).
+
+^P recalls the previous history item.
+
+^Q cancels scroll lock mode and scrolls to the end.
+
+^S activates scroll lock mode. When activated, END and arrows will scroll
+the view, and it will not automatically scroll when data is received. Push
+RETURN or ^Q to cancel scroll lock mode.
+
+^U destroys the text currently being edited.
+
+^V treats the next byte entered as literal data.
+
+^X cancels pending network I/O.
+
+^Z suspends the program (it sends a SIGTSTP signal to itself).
+
+SPACE at the beginning of a line, when it is connected and a current
+channel is set, will insert PRIVMSG and the current channel name and
+a colon.
+
+HOME, END, and arrows will move the cursor within the editing line.
+
+
+=== Configuration file ===
+
+The configuration file is a ASCII text file which contains commands which
+will be executed when azirc is starting, in order, one per line.
+
+Some special codes are available in this file.
+
+Commands can start with the prefixes @ / ! which have their normal meanings
+(see the below sections), but ^ and % and # also have special meanings in
+the configuration file.
+
+A line that starts with % begins the definition of a macro; the name of the
+macro is on the same line immediately after % without a space in between.
+Anything listed below is not executed immediately, but is the definition of
+a macro that can be called by pushing TAB and then the name of the macro.
+The definition ends at the next macro definition. The % has no special
+meaning anywhere else in the line other than the beginning.
+
+A line that starts with # is a comment and is ignored. There is no special
+meaning for # anywhere else in the line other than the beginning.
+
+The sign ^ is used for special codes, as follows:
+
+* Control characters are denoted by ^A to ^Z as well as ^@ (null), ^[
+(escape), ^\, ^], ^^, ^_, and ^?.
+
+* The sign ^. causes the special meanings of codes at the beginning of a
+line to be suppressed after this code within this line.
+
+* The sign ^, is similar to ^. but also suppresses case folding.
+
+* The sign ^- represents a literal ^ sign.
+
+* If ^ is followed by two lowercase hex digits, then it represents a byte
+with the specified value.
+
+* The sign ^# inserts the name of the current channel.
+
+* The sign ^$ followed by a number 0 to 9 will cause it to substitute the
+value of a macro argument or command-line argument. This does not cause it
+to be automatically quoted; you must add your own quoting if necessary.
+
+* The sign ^% means that this is a macro invocation, like the TAB key in
+the interactive mode. This is only allowed inside of another macro, since
+the macro will not be defined yet if it is before any macro definitions.
+It is possible for the macro name to use dynamic codes to decide which
+macro should be invoked.
+
+* A line ending with ^! is a tail call. This is only possible if ^% is
+used at the beginning of the line (you may combine with @ if desired),
+and not for macros directly invoked by triggers or filters (although they
+can be used with invocations within other macros).
+
+
+=== Commands ===
+
+All arguments of commands can be any sequence of characters not containing
+a space and not beginning with a colon, or a colon (not part of the value)
+followed by zero or more of any non-null characters and then terminated by
+the end of the string or by a null character. (This is similar to the
+syntax used by IRC, except that IRC cannot use internal null characters
+to delimit arguments like that.)
+
+The commands listed below are slash commands. A command starting with @
+will not be added to the scrollback buffer (the result will, though), and
+TAB will make a macro invocation, and omitting the prefix (or having @ as
+the only prefix) means a IRC command.
+
+/# [text]
+  A comment that does nothing.
+
+/AUTO [modes]
+  Controls some built-in filters. See the below section for details. If
+  you put + and the filter letters then it enables them, - disables them,
+  and = will disable all and enable the ones you specified. If you do not
+  specify, then it tells you the current setting.
+
+/AUTOCH [prefixes [separators]]
+  Views or changes the setting for automatically setting the current
+  channel. If you use JOIN or PRIVMSG or NOTICE with a channel name that
+  starts with one of the specified prefixes, and the argument that has
+  the channel name does not have any of the separators, then it will set
+  the current channel automatically, like /CH does. Set the prefixes to
+  a blank string (by putting a colon by itself) to disable this function;
+  you can also use /AUTO -c to disable this function without changing the
+  channel prefix string, if desired.
+
+/C [host [port]]
+  Connect to specified IRC server. If the host is omitted, then localhost
+  is assumed. If the port is omitted, then 194 is assumed.
+
+/CD dir
+  Change directory.
+
+/CH [channel]
+  Set the current channel. If not specified, display the current channel.
+
+/CLS
+  Clear the scrollback buffer.
+
+/COARSETIME [0|1]
+  Controls coarse time mode. Specify 0 to disable or 1 to enable. If not
+  specified, displays the current setting.
+
+/COLOR usage codes
+  Define the graphic rendition for the specified usage number (see the
+  below section for a list of usage numbers). The codes are expected to
+  be a sequence of numbers with semicolons in between, which are the SGR
+  numbers (see your terminal documentation for which ones are valid). (It
+  will automatically add 0 at the beginning, so you do not need to add 0
+  to this list by yourself.)
+
+/CS [host [port]]
+  Connect securely to specified IRC server, like /C but it will use TLS,
+  and the default port number is 994 instead of 194. (Controls for client
+  and server certificates, TLS options, etc is not implemented yet.)
+
+/CU path
+  Connect to a UNIX socket.
+
+/DIS
+  Disconnect.
+
+/ECHO text
+  Display text as system text.
+
+/F name flags regexp [act_type act_value]
+  Display filters or add or change a filter. (Note that when adding filters
+  using the configuration file, any ^ must be written as ^- because ^ has a
+  special meaning in the configuration file.) See the below section about
+  filters for details. The name is from one to seven characters, and then
+  the flags, the regular expression, and optional action.
+
+/F name +
+  Enable a filter.
+
+/F name -
+  Disable a filter.
+
+/F name !
+  Delete a filter.
+
+/F
+  Lists all existing filters and their status.
+
+/FTEST name subject
+  Test a filter.
+
+/HISTORY [lines]
+  Tell or set the number of entry lines of history. If you set this, then
+  the history is also cleared.
+
+/HLIST
+  Display list of history.
+
+/ITEMTIME 0|1|2|3
+  Controls the display of timestamps for messages, where 0 means none, 1
+  means time of day only, 2 means date and time, and 3 is like 1 but there
+  will be an extra line preceding it to indicate the date if the date does
+  not match that of the previous message.
+
+/LOG [file]
+  Enable or disable logging. If a file is specified, enables logging to
+  the specified file, otherwise disables logging. If the file already
+  exists, the new log is appended to the existing file.
+
+/LOGPIPE [shell_command]
+  Like /LOG but runs another program and sends the log as the input of
+  that other program, instead.
+
+/MAXENTRY [bytes [rows]]
+  Set the maximum entry size. The default is 1024 bytes and 2 rows.
+
+/MIDFORMAT [format]
+  Change the middle line format. (See the below section.)
+
+/MIDTIME 0|1
+  Specifies whether or not to display the current time in the middle line.
+
+/Q [exit_status]
+  Quit.
+
+/RAWTTY text
+  Send the text directly to the terminal without interpretation. This is
+  expected to control control sequences to control the terminal.
+
+/SCROLLBACK [bytes lines]
+  Set the scrollback buffer size. If not specified, tells you what the
+  current setting is.
+
+/USTATUS [text]
+  Change or show the value of the user status. This is only used for
+  display and does not affect the behaviour of the program.
+
+/WINCH
+  Force checking the terminal size and redrawing the screen. (It will
+  normally do this automatically, but you can force it to do.)
+
+
+=== Graphic rendition usage numbers ===
+
+0: The screen background when the screen is cleared.
+
+1: Normal text that does not use anything more specific.
+
+2: The middle line.
+
+3: Text in the middle line with alternate rendition A.
+
+4: Text in the middle line with alternate rendition B.
+
+5: The entry prefix, if there is any.
+
+6: The name part of a received IRC message.
+
+7: The text in a IRC message.
+
+8: System messages that do not come from the IRC server.
+
+9: Time stamps for messages.
+
+10: The date, when a separate date is used than the time.
+
+11: IRC command names.
+
+12: The colon preceding long text in a IRC or slash command.
+
+13: Slash command names.
+
+14: The representation of control characters.
+
+15: Prefix in the upper window for your own commands that have been sent
+to the IRC server.
+
+16: Current time display in the middle line.
+
+17: Tab command names.
+
+18: Password masking. This is used for the arguments of any command that
+begins with "PASS ", and will display asterisks instead of the argument.
+
+19: Indicator for marked messages.
+
+20: Indicator for line wrapping.
+
+
+=== Middle line format ===
+
+The following commands are available. In the below list, n means a number
+in decimal format, and f is a field code. For numbers, you can also use
+# to mean the number of columns, and you can use + and - for arithmetic.
+
+_    Add a space.
+
+|    Add a separator.
+
+n@   Move to the specified zero-based column position.
+
+A    Select rendition A.
+
+B    Select rendition B.
+
+C    Connection marker.
+
+E    Escape sequence/literal marker.
+
+I    Insert/overwrite marker.
+
+L    Log marker.
+
+R    Retry marker.
+
+S    Scroll indicator.
+
+X    Select default rendition.
+
+n<f  Left align the specified field with the specified field width.
+
+n>f  Right align the specified field with the specified field width.
+
+*f   Display the specified field at its normal width.
+
+The possible field codes are listed below.
+
+E    Escape sequence or literal marker.
+
+H    Host name and port number.
+
+c    Number of terminal columns.
+
+h    Host name.
+
+p    Port number.
+
+r    Number of terminal rows.
+
+u    User status.
+
+y    History status.
+
+
+=== Filters ===
+
+The filter uses a PCRE2 regular expression (see the "pcre2pattern" man page
+for details of the format), without Unicode.
+
+A filter definition has a name, which is from one up to seven characters.
+When defining a filter, you may optionally add < or > followed by the name
+of an existing filter to put it before or after that filter, or >> to put
+it after all other filters or << to put it before all other filters; if
+none of these are specified then >> is assumed, unless the name contains #
+in which case it is placed after the latest one with the same characters
+coming before the # (including # itself) than this one.
+
+Each filter definition can also have a combination of the following flags:
+
+D = Initially disable the filter (it can be enabled later).
+
+E = Event triggers.
+
+I = Invert the filter, causing it to match if the pattern doesn't match.
+
+J = Enable the JIT compiler (this is not always possible on all computers).
+
+M = Filter and possibly modify macro invocations (both in the configuration
+file and entered interactively).
+
+Q = Disable some optimizations in PCRE2. (This is the same as specifying
+(*NO_START_OPT) within the pattern. You can disable other optimizations
+within the pattern as well, but the Q flag won't necessarily disable them.)
+
+R = Filter messages from the remote server.
+
+S = Filter being triggered by messages being sent to the remote server.
+This does not modify the message being sent, but can do other things.
+
+U = Cause unset backreferences to match empty strings.
+
+V = Use this filter to control visibility of messages in alternate views.
+
+(Some of the above are not implemented yet.)
+
+Each filter definition also has a group number from 0 to 255. If the flags
+contains any digits then they represent the group number, otherwise the
+group number will be zero.
+
+The pattern may contain marks, callouts, and/or named capture groups which
+control the effect of the filter. If there are multiple marks, only the
+last one applies; however, the other kinds can have more than one that can
+apply, in addition to the mark (if any). Note also that, in most cases,
+callouts can be effective even if it does not match or if the callout
+occurs in a part of the regular expression that is not used; however, marks
+and named capture groups are only effective if they match and they occur in
+the parts of the regular expression that is used. If you put the callout at
+the end, that will usually prevent it from applying unless it matches.
+
+A mark or callout whose name starts with + or - will turn on or off
+specific effects of the filter, which are the following letters (the
+letters in parentheses indicate which filter flags it can be used with,
+if it is not applicable to all of them). For callouts, the ' delimiter
+must be used.
+
+D = Disable this filter if it matches.
+
+F = Stop executing further filters for this event.
+
+L (RS) = Do not write this line into the log file.
+
+M (RS) = Make this line marked in the display.
+
+S (RS) = Do not write this line into the scroll back buffer.
+
+
+=== Built-in filters ===
+
+The following built-in filters are available.
+
+c = Change the current channel on appropriate user input, as described for
+the /AUTOCH command. (This can be used to disable that function even though
+it remains configured, for use with user-defined filters.)
+
+p = Automatically respond to pings from the server. In this case, the ping
+and pong are not displayed.
+
+T = Automatically respond to TIME requests from other clients. This does
+not suppress the display of the request or of the response.
+
+V = Automatically respond to VERSION requests from other clients. This does
+not suppress the display of the request or of the response.
+
+The default setting is +cp (only set current channel and respond to pings).
+
+(N.B.: T and V are not implemented yet.)

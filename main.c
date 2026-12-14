@@ -40,9 +40,16 @@ typedef struct {
 } MacroInfo;
 
 typedef struct {
-  pcre2_code*pattern;
+  pcre2_code*patt;
   char name[8];
-  uint8_t kind,group;
+  union {
+    char*sub;
+    void(*call)(int,char**);
+    uint32_t offset;
+  } ext;
+  uint16_t flag;
+  uint8_t group;
+  uint8_t act;
 } FilterInfo;
 
 typedef struct {
@@ -50,6 +57,11 @@ typedef struct {
   uint8_t kind,command;
   char date[16]; // YYYYMMDDHHMMSS..
 } ScrollbackLine;
+
+typedef struct {
+  short len,prelen;
+  char*data;
+} HistoryLine;
 
 #define COMMAND_SLASH 0x01
 #define COMMAND_AT 0x02
@@ -65,15 +77,22 @@ typedef struct {
 #define SCRBACK_EXCLUDE 0x40
 #define SCRBACK_DAYGROUP 0x80
 
-#define FILTER_REMOTE 0x01
-#define FILTER_SYSTEM 0x02
-#define FILTER_WINDOW 0x04
-#define FILTER_INVERT 0x08
+#define FILTER_REMOTE 0x0001
+#define FILTER_INPUT 0x0002
+#define FILTER_MACRO 0x0008
+#define FILTER_ALTVIEW 0x0010
+#define FILTER_INVERT 0x4000
+#define FILTER_ENABLE 0x8000
 
 #define ITEMTIME_NONE 0
 #define ITEMTIME_TIME 1
 #define ITEMTIME_DATETIME 2
 #define ITEMTIME_DAYGROUP 3
+
+#define AUTO_PONG 0x0001
+#define AUTO_TIME 0x0002
+#define AUTO_VERSION 0x0004
+#define AUTO_CHANNEL 0x0008
 
 enum {
   COLOR_BACKGROUND=0,
@@ -103,6 +122,17 @@ enum {
 enum {
   EVENT_TTY,
   EVENT_CLIENT,
+};
+
+enum {
+  ACT_NONE=0,
+  ACT_REPLACE,
+  ACT_REPLACEG,
+  ACT_EXEC,
+  ACT_EXECG,
+  ACT_COMMAND,
+  ACT_USTATUS,
+  ACT_MACRO,
 };
 
 enum {RETRY_NONE,RETRY_CONNECT,RETRY_WRITE};
@@ -145,9 +175,9 @@ static clockid_t clockid=CLOCK_REALTIME;
 static char inbuf[128];
 static char overwriting=0;
 static uint8_t*scrollback;
-static uint32_t scrollsize=3000000;
+static uint32_t scrollsize=100000;
 static ScrollbackLine*scrolllines;
-static uint32_t nscrolllines=256;
+static uint32_t nscrolllines=400;
 static uint32_t firstline,lastline,viewline;
 static uint8_t viewline1;
 static char curchannel[256];
@@ -168,6 +198,23 @@ static char writebuf[WRITEBUFSIZE+2];
 static size_t writebufcur=0;
 static FilterInfo*filters;
 static uint16_t nfilters;
+static uint16_t automode=AUTO_PONG;
+static char autochanpre[32]="!#&+";
+static char autochansep[32]=", ";
+static char userstatus[32];
+static pcre2_match_data*matchdata;
+static pcre2_match_context*matchcon;
+static uint32_t novec=1;
+static uint8_t filterresult[16];
+static HistoryLine*history;
+static int nhistory,lasthist,curhist;
+static char tail_mac[3002];
+static uint16_t tail_len;
+static char tail_com;
+
+#define FilterResult(qq) (filterresult[(qq)>>3]&(1<<((qq)&7)))
+#define SetFilterResult(qq) (filterresult[(qq)>>3]|=(1<<((qq)&7)))
+#define ClearFilterResult(qq) (filterresult[(qq)>>3]&=~(1<<((qq)&7)))
 
 static char*colors[NCOLORS]={
   [COLOR_BACKGROUND]="40;37",
@@ -192,6 +239,8 @@ static char*colors[NCOLORS]={
   [COLOR_MARKED]="43;1;30",
   [COLOR_WRAP]="40;33",
 };
+
+static const char autoname[16]="pTVc????????????";
 
 #define X(x) static void cmd_##x(int,char**);
 #include "command.inc"
@@ -228,6 +277,16 @@ static const struct sigaction winch_act={
 
 static void send_line(const char*in,size_t len);
 
+static FilterInfo*find_filter(const char*name) {
+  int i;
+  char k[8];
+  snprintf(k,8,"%s",name);
+  *strchrnul(k,'<')=0;
+  *strchrnul(k,'>')=0;
+  for(i=0;i<nfilters;i++) if(!strcmp(filters[i].name,k)) return filters+i;
+  return 0;
+}
+
 static void log_time(char c) {
   struct timespec x={};
   if(logfile) {
@@ -236,18 +295,71 @@ static void log_time(char c) {
   }
 }
 
+static void do_filters(uint32_t option,uint16_t what,const void*data,size_t len) {
+  int i,j;
+  FilterInfo*f;
+  const char*s;
+  memset(filterresult,0,16);
+  for(i=0;i<nfilters;i++) {
+    if(FilterResult('F')) return;
+    ClearFilterResult('D');
+    f=filters+i;
+    if((f->flag&FILTER_ENABLE) && (f->flag&what)) {
+      j=pcre2_match(f->patt,data,len,0,0,matchdata,matchcon);
+      if(j==PCRE2_ERROR_CALLOUT) continue;
+      if(j<0 && j!=PCRE2_ERROR_NOMATCH && j!=PCRE2_ERROR_PARTIAL) {
+        f->flag&=~FILTER_ENABLE;
+        fprintf(sysecho,"* Filter \"%s\" failed with PCRE error code %d\n",f->name,j);
+        continue;
+      }
+      if(f->flag&FILTER_INVERT?j>=0:j<0) continue;
+      if(s=(const void*)pcre2_get_mark(matchdata)) {
+        if(*s=='+') for(s++;*s;s++) if(!(*s&0x7F)) SetFilterResult(*s);
+        else if(*s=='-') for(s++;*s;s++) if(!(*s&0x7F)) ClearFilterResult(*s);
+      }
+      if(FilterResult('D')) f->flag&=~FILTER_ENABLE;
+    }
+  }
+}
+
+static int filter_callout(pcre2_callout_block*x,void*y) {
+  const char*s=(const void*)x->callout_string;
+  if(!s) return 0;
+  if(s[-1]=='\'' && *s=='+') {
+    for(s++;*s;s++) if(!(*s&0x7F)) SetFilterResult(*s);
+  } else if(s[-1]=='\'' && *s=='-') {
+    for(s++;*s;s++) if(!(*s&0x7F)) ClearFilterResult(*s);
+  } else {
+    fprintf(sysecho,"* Invalid callout in filter definition\n");
+  }
+  return 0;
+}
+
 static void log_send(uint8_t kind,uint8_t command,char*data,size_t len) {
   time_t t=time(0);
   struct tm r={};
   ScrollbackLine v={.kind=kind,.command=command,.offset=0,.length=len};
   ScrollbackLine*w;
-  //TODO: filters
+  if((automode&AUTO_PONG) && (kind&SCRBACK_REMOTE) && !command) {
+    if(len>5 && (data[0]=='P' || data[0]=='p') && (data[1]=='I' || data[1]=='i') && (data[2]=='N' || data[2]=='n') && (data[3]=='G' || data[3]=='g') && data[4]==' ') {
+      data[1]+=6;
+      send_line(data,len);
+      return;
+    }
+  }
+  if(!(kind&0x0A)) {
+    do_filters(0,kind&SCRBACK_REMOTE?FILTER_REMOTE:FILTER_INPUT,data,len);
+    if(FilterResult('L')) kind&=~SCRBACK_LOG;
+    if(FilterResult('M')) kind|=SCRBACK_MARKED;
+  } else {
+    ClearFilterResult('S');
+  }
   if(((kind&SCRBACK_LOG) || (!scrollback || (kind&SCRBACK_SYSTEM))) && logfile) {
     log_time(kind&SCRBACK_SYSTEM?'*':kind&SCRBACK_REMOTE?'<':'>');
     fwrite(data,1,len,logfile);
     fputc('\n',logfile);
   }
-  if(!scrollback || !scrolllines) return;
+  if(!scrollback || !scrolllines || FilterResult('S')) return;
   localtime_r(&t,&r);
   snprintf(v.date,16,"%04d%02d%02d%02d%02d%02d",r.tm_year+1900,r.tm_mon+1,r.tm_mday,r.tm_hour,r.tm_min,r.tm_sec);
   if(v.length>scrollsize) v.length=scrollsize;
@@ -351,7 +463,7 @@ static inline int item_show(const ScrollbackLine*x,int ma) {
 }
 
 static void redraw_top(void) {
-  uint32_t y=lastline;
+  uint32_t y=viewline;
   int u=midrow+viewline1;
   top_changed=0;
   printf("\e[%d;%dH\e[0;%sm\e[1J\e[?7l",midrow,ttycols,colors[COLOR_BACKGROUND]);
@@ -382,6 +494,8 @@ static int mid_field(char id,char*f,int m) {
     case 'h': if(bio) strcpy(f,r_host); break;
     case 'n': if(bio) strcpy(f,r_port); break;
     case 'r': snprintf(f,256,"%d",ttyrows); break;
+    case 'u': snprintf(f,256,"%s",userstatus); break;
+    case 'y': snprintf(f,256,"%d",-((lasthist-curhist+nhistory)%nhistory)); break;
   }
 }
 
@@ -396,7 +510,7 @@ static void redraw_middle(void) {
   printf("\e[%d;1H\e[0;%sm\e[2K\e[?7l",midrow+1,colors[COLOR_MIDLINE]);
   while(*y) switch(i=*y++) {
     case '0' ... '9': n=10*n+i-'0'; break;
-    case '#': n=ttycols; break;
+    case '#': n=ttycols>>n; break;
     case '+': k+=s*n; s=1; n=0; break;
     case '-': k+=s*n; s=-1; n=0; break;
     case '_': putchar(' '); goto endnum;
@@ -409,6 +523,7 @@ static void redraw_middle(void) {
     case 'I': putchar(overwriting?'O':'I'); break;
     case 'L': putchar(logfile?'L':'-'); break;
     case 'R': putchar(doretry?'r':' '); break;
+    case 'S': putchar(scroll_lock?(viewline==lastline?'s':'S'):'-'); break;
     case 'X': printf("\e[0;%sm",colors[COLOR_MIDLINE]); break;
     case '<': case '*': case '>':
       if(!*y) break;
@@ -534,16 +649,59 @@ static void disconnect(void) {
 }
 
 static void cancel_io(void) {
-  if(doretry) fprintf(sysecho,"Canceled\n");
+  if(doretry) fprintf(sysecho,"Canceled!\n");
   switch(doretry) {
     case RETRY_CONNECT: disconnect(); break;
+    case RETRY_WRITE: writebufcur=0; break;
   }
   doretry=RETRY_NONE;
+}
+
+DefineCommand(AUTO) {
+  int i,k;
+  uint16_t m=automode;
+  char*p;
+  if(argc) {
+    if(argc>1) goto bad;
+    p=argv[0];
+    if(*p!='-' && *p!='+' && *p!='=') {
+      bad: fprintf(sysecho,"Improper use of /AUTO\n");
+      return;
+    }
+    for(;*p;p++) {
+      if(*p=='-') {
+        k=0;
+      } else if(*p=='+' || *p=='=') {
+        k=1; if(*p=='=') m=0;
+      } else {
+        for(i=0;i<16;i++) if(*p==autoname[i]) break;
+        if(i==16) goto bad;
+        if(k) m|=1<<i; else m&=~(1<<i);
+      }
+    }
+    automode=m;
+  } else {
+    fputc('=',sysecho);
+    for(i=0;i<16;i++) if(m&(1<<i)) fputc(autoname[i],sysecho);
+    fputc('\n',sysecho);
+  }
+}
+
+DefineCommand(AUTOCH) {
+  if(argc>2) {
+    fprintf(sysecho,"Too many arguments\n");
+  } else if(argc) {
+    snprintf(autochanpre,32,"%s",argv[0]);
+    snprintf(autochansep,32,"%s",argv[1]?:", ");
+  } else {
+    fprintf(sysecho,"Channel types: %s\nSeparators: %s\n",autochanpre,autochansep);
+  }
 }
 
 DefineCommand(C) {
   struct epoll_event ev={.events=EPOLLIN|EPOLLRDHUP,.data.u32=EVENT_CLIENT};
   disconnect();
+  *curchannel=0;
   snprintf(r_host,256,"%s",argc?argv[0]:"127.0.0.1");
   snprintf(r_port,16,"%s",argc>1?argv[1]:"194");
   bio=BIO_new_connect(r_host);
@@ -617,7 +775,11 @@ DefineCommand(COLOR) {
 }
 
 DefineCommand(CS) {
-  
+  //TODO: implement secure connection
+}
+
+DefineCommand(CU) {
+  //TODO: implement UNIX domain socket connection
 }
 
 DefineCommand(DIS) {
@@ -627,6 +789,167 @@ DefineCommand(DIS) {
 DefineCommand(ECHO) {
   int i;
   for(i=0;i<argc;i++) fprintf(sysecho,"%s\n",argv[i]);
+}
+
+DefineCommand(F) {
+  char*p;
+  FilterInfo*f;
+  int i,j;
+  uint32_t u;
+  PCRE2_SIZE er;
+  // /F name flags regexp act_type act_value
+  if(!argc) {
+    for(i=0;i<nfilters;i++) {
+      fprintf(sysecho,"%s %c",filters[i].name,filters[i].flag&FILTER_ENABLE?'+':'-');
+      if(filters[i].flag&FILTER_INVERT) fputc('I',sysecho);
+      if(filters[i].flag&FILTER_MACRO) fputc('M',sysecho);
+      if(filters[i].flag&FILTER_REMOTE) fputc('R',sysecho);
+      if(filters[i].flag&FILTER_INPUT) fputc('S',sysecho);
+      if(filters[i].flag&FILTER_ALTVIEW) fputc('V',sysecho);
+      if(filters[i].group) fprintf(sysecho,"%d",filters[i].group);
+      fputc('\n',sysecho);
+    }
+  } else if(argc==2 && argv[1][0] && !argv[1][1]) {
+    f=find_filter(argv[0]);
+    if(!f) {
+      notfound:
+      if(argc!=2 || argv[1][0]=='+') fprintf(sysecho,"Not found\n");
+      return;
+    }
+    switch(argv[1][0]) {
+      case '-': f->flag&=~FILTER_ENABLE; break;
+      case '+': f->flag|=FILTER_ENABLE; break;
+      case '!':
+        delete:
+        pcre2_code_free(f->patt);
+        switch(f->act) {
+          case ACT_REPLACE: case ACT_REPLACEG:
+          case ACT_EXEC: case ACT_EXECG:
+          case ACT_USTATUS:
+            free(f->ext.sub); break;
+        }
+        --nfilters;
+        if(f==filters && !nfilters) {
+          free(filters);
+          filters=0;
+          if(novec==1) return;
+          pcre2_match_data_free(matchdata);
+          matchdata=pcre2_match_data_create(1,0);
+          if(!matchdata) err(1,"Allocation failed");
+          novec=1;
+        } else {
+          i=f-filters;
+          memmove(f,f+1,(nfilters-i)*sizeof(FilterInfo));
+        }
+        break;
+      default: fprintf(sysecho,"Improper use of /F\n");
+    }
+  } else if(argc==3 || argc==5) {
+    if(find_filter(argv[0])) {
+      fprintf(sysecho,"Filter is already defined\n");
+      return;
+    }
+    filters=realloc(filters,(nfilters+1)*sizeof(FilterInfo));
+    p=argv[0]+strcspn(argv[0],"<>");
+    if(*p=='>' && p[1]=='>') {
+      f=filters+nfilters;
+    } else if(*p=='<' && p[1]=='<') {
+      f=filters;
+      memmove(f+1,f,nfilters*sizeof(FilterInfo));
+    } else if(*p=='>' || *p=='<') {
+      f=find_filter(p+1);
+      if(!f) goto notfound;
+      if(*p=='>') f++;
+      i=f-filters;
+      if(i<nfilters) memmove(f+1,f,(nfilters-i)*sizeof(FilterInfo));
+    } else if(p=strchr(p,'#')) {
+      for(i=nfilters-1;i>=0;i--) if(!memcmp(filters[i].name,argv[0],p+1-argv[0])) break;
+      if(i<0) goto notfound;
+      f=filters+(++i);
+      if(i<nfilters) memmove(f+1,f,(nfilters-i)*sizeof(FilterInfo));
+    } else {
+      f=filters+nfilters;
+    }
+    ++nfilters;
+    *f=(FilterInfo){};
+    snprintf(f->name,8,"%s",argv[0]);
+    *strchrnul(f->name,'<')=*strchrnul(f->name,'>')=0;
+    j=0;
+    f->flag=FILTER_ENABLE;
+    for(p=argv[1];*p;p++) switch(*p) {
+      case 'D': case 'd': f->flag&=~FILTER_ENABLE; break;
+      case 'I': case 'i': f->flag^=FILTER_INVERT; break;
+      case 'J': case 'j': j|=1; break;
+      case 'M': case 'm': f->flag|=FILTER_MACRO; break;
+      case 'Q': case 'q': j|=2; break;
+      case 'R': case 'r': f->flag|=FILTER_REMOTE; break;
+      case 'S': case 's': f->flag|=FILTER_INPUT; break;
+      case 'U': case 'u': j|=4; break;
+      case 'V': case 'v': f->flag|=FILTER_ALTVIEW; break;
+      case '0' ... '9': f->group=10*f->group+*p-'0'; break;
+      default: fprintf(sysecho,"Improper flag: %c\n",*p); goto delete;
+    }
+    f->patt=pcre2_compile((void*)argv[2],PCRE2_ZERO_TERMINATED,
+     PCRE2_ALLOW_EMPTY_CLASS|PCRE2_ALT_VERBNAMES|PCRE2_DOLLAR_ENDONLY|PCRE2_DOTALL|PCRE2_DUPNAMES|PCRE2_NEVER_UCP|PCRE2_NEVER_UTF
+     |(j&2?PCRE2_NO_START_OPTIMIZE:0)|(j&4?PCRE2_MATCH_UNSET_BACKREF:0) ,&i,&er,0);
+    if(!f->patt) {
+      PCRE2_UCHAR b[256];
+      if(pcre2_get_error_message(i,b,255)<1) strcpy(b,"???");
+      fprintf(sysecho,"PCRE error (at %lu): %s\n",(unsigned long)er,(void*)b);
+      goto delete;
+    }
+    if(pcre2_pattern_info(f->patt,PCRE2_INFO_CAPTURECOUNT,&u)) u=0;
+    if(novec<=u) {
+      novec=u+1;
+      pcre2_match_data_free(matchdata);
+      matchdata=pcre2_match_data_create(novec,0);
+      if(!matchdata) err(1,"Allocation failed");
+    }
+    if(j&1) pcre2_jit_compile(f->patt,PCRE2_JIT_COMPLETE);
+    //TODO: action codes
+  } else {
+    fprintf(sysecho,"Wrong number of arguments\n");
+  }
+}
+
+DefineCommand(FTEST) {
+  const char*s;
+  FilterInfo*f;
+  int i,j;
+  if(argc!=2) {
+    fprintf(sysecho,"Wrong number of arguments\n");
+    return;
+  }
+  f=find_filter(argv[0]);
+  if(!f) {
+    fprintf(sysecho,"Not found\n");
+    return;
+  }
+  memset(filterresult,0,16);
+  j=pcre2_match(f->patt,argv[1],PCRE2_ZERO_TERMINATED,0,0,matchdata,matchcon);
+  fprintf(sysecho,"Return code: %d\nResult bits: ",j);
+  for(i=0;i<128;i++) if(FilterResult(i)) fputc(i,sysecho);
+  fputc('\n',sysecho);
+  if(s=(const void*)pcre2_get_mark(matchdata)) fprintf(sysecho,"Mark: %s\n",s);
+  if(j<0) return;
+  //TODO: captured strings
+}
+
+DefineCommand(HISTORY) {
+  if(argc) {
+    free(history);
+    lasthist=curhist=0;
+    nhistory=strtol(argv[0],0,10);
+    if(nhistory>0) {
+      history=calloc(nhistory,sizeof(HistoryLine));
+      if(!history) err(1,"Allocation failed");
+    } else {
+      history=0;
+      nhistory=0;
+    }
+  } else {
+    fprintf(sysecho,"%d\n",nhistory);
+  }
 }
 
 DefineCommand(ITEMTIME) {
@@ -727,6 +1050,10 @@ DefineCommand(SCROLLBACK) {
   }
 }
 
+DefineCommand(USTATUS) {
+  if(argc) snprintf(userstatus,32,"%s",argv[0]); else fprintf(sysecho,"%s\n",userstatus);
+}
+
 DefineCommand(WINCH) {
   window_changed=1;
 }
@@ -749,7 +1076,7 @@ static void do_read_from_server(void) {
       do {
         *p=0; s=p-readbuf;
         if(s && p[-1]=='\r') p[-1]=0,s--;
-        log_send(SCRBACK_REMOTE,0,readbuf,s);
+        log_send(SCRBACK_REMOTE|SCRBACK_LOG,0,readbuf,s);
         memmove(readbuf,p+1,(readbuf+readbufcur)-(p+1));
         readbufcur-=((p+1)-readbuf);
       } while(p=memchr(readbuf,'\n',readbufcur));
@@ -833,6 +1160,8 @@ static void read_config(const MacroInfo*mac,int argc,char**argv);
 
 static void exec_command(char*line,uint32_t len,uint8_t flag) {
   char*end=line+len;
+  tailcall:
+  *tail_mac=0;
   if(!len) return;
   if(!(flag&COMMAND_AT)) {
     if(len>4 && !memcmp(line,"PASS ",5)) log_send(SCRBACK_PASSWORD|(flag?SCRBACK_COMMAND:0),flag,"PASS *****",10);
@@ -878,13 +1207,37 @@ static void exec_command(char*line,uint32_t len,uint8_t flag) {
       const MacroInfo*y=0;
       if(y=bsearch(&k,macros,nmacros,sizeof(MacroInfo),macro_compar)) {
         read_config(y,argc,argv);
+        if(*tail_mac) {
+          line=tail_mac+1;
+          memmove(tail_mac+1,tail_mac,tail_len+1);
+          len=tail_len;
+          flag=tail_com;
+          goto tailcall;
+        }
       } else {
         fprintf(sysecho,"Undefined macro: %s\n",k.name);
       }
     }
   } else if(flag&COMMAND_BANG) {
+#if 0
     system(line);
+#else
+    fprintf(sysecho,"Not implemented\n");
+#endif
   } else if(bio) {
+    if((automode&AUTO_CHANNEL) && *autochanpre) {
+      int k;
+      char*s;
+      char*e=line+len;
+      if(((len>(k=8) && !memcmp(line,"PRIVMSG ",8)) || (len>(k=5) && !memcmp(line,"JOIN ",5))) && strchr(autochanpre,line[k])) {
+        s=line+k+1;
+        while(s<e && *s && *s!=' ' && *s!='\r' && !strchr(autochansep,*s)) s++;
+        if(s==e || *s==' ') {
+          e=line+k; k=s-e;
+          if(k>0 && k<256) memcpy(curchannel,e,k),curchannel[k]=0;
+        }
+      }
+    }
     send_line(line,len);
   } else {
     fprintf(sysecho,"Not connected\n");
@@ -892,13 +1245,17 @@ static void exec_command(char*line,uint32_t len,uint8_t flag) {
 }
 
 static void read_config(const MacroInfo*mac,int argc,char**argv) {
+  uint32_t of;
   MacroInfo mi={};
   uint8_t com=0;
   char line[3000]={};
   int b=0;
   int c,i;
   char s=0;
-  if(mac) fseek(configfile,mac->offset,SEEK_SET);
+  if(mac) {
+    of=ftell(configfile);
+    fseek(configfile,mac->offset,SEEK_SET);
+  }
   m0: while((c=fgetc(configfile))>0) switch(c) {
     case '\t': c=' '; if(s) goto normal; break;
     case '\r': /* ignore */ break;
@@ -937,9 +1294,16 @@ static void read_config(const MacroInfo*mac,int argc,char**argv) {
           }
           break;
         case '%': com|=COMMAND_TAB; break;
+        case '!':
+          // Tail call
+          if(!mac || !(com&COMMAND_TAB)) break;
+          tail_com=com;
+          memcpy(tail_mac,line,b);
+          tail_mac[tail_len=b]=0;
+          return;
       }
       break;
-    case '%': if(s) goto normal; if(mac) return; goto m1;
+    case '%': if(s) goto normal; if(mac) goto end; goto m1;
     case 'a' ... 'z': if(s<2) c+='A'-'a'; goto normal;
     default: normal: if(b<2999) line[b++]=c; if(!s) s=1;
   } return;
@@ -956,12 +1320,13 @@ static void read_config(const MacroInfo*mac,int argc,char**argv) {
     case 'a' ... 'z': c+='A'-'a'; // fall through
     case 'A' ... 'Z': case '0' ... '9': case '-': case '_': case '.': case '+':
       if(b<2999) line[b++]=c;
-  } return;
+  } goto end;
   m2: while((c=fgetc(configfile))>0) switch(c) {
     case '\n': s=0; break;
     case '%': if(!s) goto m1; break;
     default: if(c>0x20) s=1;
-  } return;
+  } goto end;
+  end: if(mac) fseek(configfile,of,SEEK_SET);
 }
 
 static void process_esc(void) {
@@ -977,12 +1342,22 @@ static void process_esc(void) {
       }
     } else if(iesclen>2 && iesc[2]=='A') {
       // Up
-      entrycur-=ttycols;
-      if(entrycur<0) entrycur=0;
+      if(scroll_lock) {
+        if(viewline!=firstline && !viewline--) viewline=nscrolllines-1;
+        viewline1=0; redraw_top();
+      } else {
+        entrycur-=ttycols;
+        if(entrycur<0) entrycur=0;
+      }
     } else if(iesclen>2 && iesc[2]=='B') {
       // Down
-      entrycur+=ttycols;
-      if(entrycur>entrylen) entrycur=entrylen;
+      if(scroll_lock) {
+        if(viewline!=lastline && ++viewline==nscrolllines) viewline=0;
+        viewline1=0; redraw_top();
+      } else {
+        entrycur+=ttycols;
+        if(entrycur>entrylen) entrycur=entrylen;
+      }
     } else if(iesclen>2 && iesc[2]=='C') {
       // Right
       if(entrycur<entrylen) ++entrycur;
@@ -991,11 +1366,28 @@ static void process_esc(void) {
       if(entrycur) --entrycur;
     } else if(iesclen>3 && iesc[2]=='1' && iesc[3]=='~') {
       // Home
-      entrycur=entryprelen;
+      if(!scroll_lock) entrycur=entryprelen;
     } else if(iesclen>3 && iesc[2]=='4' && iesc[3]=='~') {
       // End
-      entrycur=entrylen;
+      if(scroll_lock) {
+        viewline=lastline; viewline1=0; redraw_top();
+      } else {
+        entrycur=entrylen;
+      }
+    } else if(iesclen>3 && scroll_lock && iesc[2]=='5' && iesc[3]=='~') {
+      // Page up
+      if(viewline!=firstline) {
+        
+      }
+      viewline1=0; redraw_top();
+    } else if(iesclen>3 && scroll_lock && iesc[2]=='6' && iesc[3]=='~') {
+      // Page down
+      if(viewline!=lastline) {
+        
+      }
+      viewline1=0; redraw_top();
     } else {
+      if(iesclen>2 && iesc[iesclen-1]>'@') iesclen=0;
       return;
     }
   }
@@ -1008,6 +1400,14 @@ static void process_key(uint8_t c) {
     goto literal;
   }
   switch(c) {
+    case 0x03:
+      iesclen=0;
+      if(!*curchannel || entrycur!=entrylen) goto bell;
+      entrylen+=snprintf(entry+entrylen,maxentry-entrylen,"%s",curchannel);
+      if(entrylen>maxentry) entrylen=maxentry,putchar(0x07);
+      entrycur=entrylen;
+      break;
+    case 0x07: iesclen=0; goto bell;
     case 0x08: case 0x7F:
       iesclen=0;
       if(!entrycur) break;
@@ -1025,16 +1425,49 @@ static void process_key(uint8_t c) {
       break;
     case 0x0C: iesclen=0; window_changed=1; break;
     case 0x0D:
+      if(scroll_lock) goto unlock;
       entry[entrylen]=0;
       if((!entryprelen || (entryprelen==1 && *entry=='@')) && doretry) goto bell;
       if(entrylen) {
         int i,j,k;
+        if(history && (entrylen-entryprelen<=5 || memcmp(entry+entryprelen,"PASS ",5))) {
+          free(history[lasthist].data);
+          if(history[lasthist].data=malloc(entrylen+1)) {
+            memcpy(history[lasthist].data,entry,entrylen);
+            history[lasthist].data[entrylen]=0;
+            history[lasthist].prelen=entryprelen; history[lasthist].len=entrylen;
+          } else {
+            history[lasthist].prelen=history[lasthist].len=0;
+          }
+          if(++lasthist==nhistory) lasthist=0;
+          curhist=lasthist;
+        }
         for(i=j=0;i<entryprelen;i++) j|=(entry[i]=='/'?COMMAND_SLASH:entry[i]=='@'?COMMAND_AT:entry[i]=='!'?COMMAND_BANG:entry[i]=='\t'?COMMAND_TAB:0);
         i=entryprelen; k=entrylen;
         entrycur=entrylen=entryprelen=0;
         exec_command(entry+i,k-i,j);
       }
       break;
+    case 0x0E: c=1; goto history;
+    case 0x10: c=nhistory-1; history:
+      iesclen=0;
+      if(!history || curhist==(c==1?lasthist:(lasthist+1)%nhistory)) break;
+      if(curhist==lasthist) {
+        if(history[curhist].data=realloc(history[curhist].data,entrylen+1)) {
+          memcpy(history[curhist].data,entry,entrylen);
+          history[curhist].data[entrylen]=0;
+          history[curhist].prelen=entryprelen; history[curhist].len=entrylen;
+        }
+      }
+      curhist=(curhist+c)%nhistory;
+      entryprelen=history[curhist].prelen;
+      entrylen=history[curhist].len;
+      if(entrylen>maxentry) entrylen=maxentry;
+      if(history[curhist].data) memcpy(entry,history[curhist].data,entrylen);
+      entrycur=entrylen;
+      break;
+    case 0x11: unlock: iesclen=0; scroll_lock=0; viewline=lastline; viewline1=0; redraw_top(); break;
+    case 0x13: iesclen=0; scroll_lock=1; break;
     case 0x15: iesclen=0; entrycur=entrylen=entryprelen=0; break;
     case 0x16: case 0x1B: *iesc=c; iesclen=1; break;
     case 0x18: iesclen=0; cancel_io(); break;
@@ -1050,18 +1483,14 @@ static void process_key(uint8_t c) {
             }
             break;
           } else if(c==' ' && !memchr(entry,'/',entryprelen)) {
-            if(!bio || !*curchannel) goto bell;
+            if(!*curchannel) goto bell;
             entrylen+=snprintf(entry+entryprelen,maxentry-entryprelen,"PRIVMSG %s :",curchannel);
             if(entrylen>maxentry) entrylen=maxentry,putchar(0x07);
             entrycur=entrylen;
+            break;
           }
         }
         if(c>='a' && c<='z' && (entrycur==entryprelen || entry[entrycur]!=':') && !memchr(entry,' ',entrycur) && !memchr(entry,'!',entryprelen)) c+='A'-'a';
-        if(c==' ' && !entrycur && !entrylen) {
-          if(!*curchannel || !bio) goto bell;
-          entrycur=entrylen=snprintf(entry,maxentry,"PRIVMSG %s :",curchannel);
-          break;
-        }
         literal:
         if(entrycur==entrylen && entrycur<maxentry) {
           entry[entrycur++]=c; entrylen++;
@@ -1069,7 +1498,7 @@ static void process_key(uint8_t c) {
           entry[entrycur++]=c;
         } else if(entrylen<maxentry) {
           memmove(entry+entrycur+1,entry+entrycur,entrylen-entrycur);
-          entry[entrycur++]=c;
+          entry[entrycur++]=c; entrylen++;
         } else {
           bell: putchar(0x07);
         }
@@ -1148,6 +1577,10 @@ int main(int argc,char**argv) {
       fflush(stdout);
       raise(SIGSTOP);
     }
+    matchdata=pcre2_match_data_create(1,0);
+    matchcon=pcre2_match_context_create(0);
+    if(!matchdata || !matchcon) err(1,"Allocation failed");
+    pcre2_set_callout(matchcon,filter_callout,0);
     set_tty_poll();
     sysecho=fopencookie(0,"w",(cookie_io_functions_t){.write=sysecho_write});
     if(!sysecho) err(1,"Allocation failed");
