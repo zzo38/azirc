@@ -198,7 +198,7 @@ static char writebuf[WRITEBUFSIZE+2];
 static size_t writebufcur=0;
 static FilterInfo*filters;
 static uint16_t nfilters;
-static uint16_t automode=AUTO_PONG;
+static uint16_t automode=AUTO_PONG|AUTO_CHANNEL;
 static char autochanpre[32]="!#&+";
 static char autochansep[32]=", ";
 static char userstatus[32];
@@ -312,10 +312,10 @@ static void do_filters(uint32_t option,uint16_t what,const void*data,size_t len)
         fprintf(sysecho,"* Filter \"%s\" failed with PCRE error code %d\n",f->name,j);
         continue;
       }
-      if(f->flag&FILTER_INVERT?j>=0:j<0) continue;
+      if((f->flag&FILTER_INVERT)?(j>=0):(j<0)) continue;
       if(s=(const void*)pcre2_get_mark(matchdata)) {
-        if(*s=='+') for(s++;*s;s++) if(!(*s&0x7F)) SetFilterResult(*s);
-        else if(*s=='-') for(s++;*s;s++) if(!(*s&0x7F)) ClearFilterResult(*s);
+        if(*s=='+') for(s++;*s;s++) if(!(*s&~0x7F)) SetFilterResult(*s);
+        else if(*s=='-') for(s++;*s;s++) if(!(*s&~0x7F)) ClearFilterResult(*s);
       }
       if(FilterResult('D')) f->flag&=~FILTER_ENABLE;
     }
@@ -326,9 +326,9 @@ static int filter_callout(pcre2_callout_block*x,void*y) {
   const char*s=(const void*)x->callout_string;
   if(!s) return 0;
   if(s[-1]=='\'' && *s=='+') {
-    for(s++;*s;s++) if(!(*s&0x7F)) SetFilterResult(*s);
+    for(s++;*s;s++) if(!(*s&~0x7F)) SetFilterResult(*s);
   } else if(s[-1]=='\'' && *s=='-') {
-    for(s++;*s;s++) if(!(*s&0x7F)) ClearFilterResult(*s);
+    for(s++;*s;s++) if(!(*s&~0x7F)) ClearFilterResult(*s);
   } else {
     fprintf(sysecho,"* Invalid callout in filter definition\n");
   }
@@ -354,7 +354,7 @@ static void log_send(uint8_t kind,uint8_t command,char*data,size_t len) {
   } else {
     ClearFilterResult('S');
   }
-  if(((kind&SCRBACK_LOG) || (!scrollback || (kind&SCRBACK_SYSTEM))) && logfile) {
+  if(((kind&SCRBACK_LOG) || (!scrollback && (kind&SCRBACK_SYSTEM))) && logfile) {
     log_time(kind&SCRBACK_SYSTEM?'*':kind&SCRBACK_REMOTE?'<':'>');
     fwrite(data,1,len,logfile);
     fputc('\n',logfile);
@@ -910,6 +910,10 @@ DefineCommand(F) {
   } else {
     fprintf(sysecho,"Wrong number of arguments\n");
   }
+}
+
+DefineCommand(FAKER) {
+  if(argc) log_send(SCRBACK_REMOTE,0,argv[0],strlen(argv[0]));
 }
 
 DefineCommand(FTEST) {

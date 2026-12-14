@@ -208,6 +208,9 @@ the only prefix) means a IRC command.
 /F
   Lists all existing filters and their status.
 
+/FAKER text
+  Act like it has received the text from the server.
+
 /FTEST name subject
   Test a filter.
 
@@ -434,6 +437,9 @@ L (RS) = Do not write this line into the log file.
 M (RS) = Make this line marked in the display.
 
 S (RS) = Do not write this line into the scroll back buffer.
+
+A mark name starting with _ does nothing, but can be used with (*SKIP) or
+to prevent a mark from having the effects listed above.
 
 
 === Built-in filters ===
