@@ -252,6 +252,11 @@ the only prefix) means a IRC command.
   Send the text directly to the terminal without interpretation. This is
   expected to control control sequences to control the terminal.
 
+/RLIMIT which [value]
+  Checks or defines rlimits. (See the man page about rlimit.) The "which"
+  is one of the letters: A (RLIMIT_AS), D (RLIMIT_DATA), F (RLIMIT_FSIZE),
+  O (RLIMIT_NOFILE), S (RLIMIT_STACK).
+
 /SCROLLBACK [bytes lines]
   Set the scrollback buffer size. If not specified, tells you what the
   current setting is.

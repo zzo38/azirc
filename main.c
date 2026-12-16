@@ -23,6 +23,7 @@ exit
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -1026,6 +1027,27 @@ DefineCommand(Q) {
 
 DefineCommand(RAWTTY) {
   if(argc) fputs(argv[0],stdout);
+}
+
+DefineCommand(RLIMIT) {
+  struct rlimit x={};
+  int r;
+  if(!argc) return;
+  switch(argv[0][0]) {
+    case 'A': case 'a': r=RLIMIT_AS; break;
+    case 'D': case 'd': r=RLIMIT_DATA; break;
+    case 'F': case 'f': r=RLIMIT_FSIZE; break;
+    case 'O': case 'o': r=RLIMIT_NOFILE; break;
+    case 'S': case 's': r=RLIMIT_STACK; break;
+    default: fprintf(sysecho,"Improper /RLIMIT\n"); return;
+  }
+  if(argc==1) {
+    if(getrlimit(r,&x)) { fprintf(sysecho,"%m\n"); return; }
+    fprintf(sysecho,"%llu %llu\n",(unsigned long long)x.rlim_cur,(unsigned long long)x.rlim_max);
+  } else if(argc==2) {
+    x.rlim_cur=x.rlim_max=strtoll(argv[1],0,10);
+    if(setrlimit(r,&x)) { fprintf(sysecho,"%m\n"); return; }
+  }
 }
 
 DefineCommand(SCROLLBACK) {
