@@ -189,6 +189,13 @@ the only prefix) means a IRC command.
 /ECHO text
   Display text as system text.
 
+/ENFORCE file
+  This command is used for enforcing external sandboxing (such as the
+  example program for Landlock). It will try to open the file to read
+  and if it is successful, then it will display an error message and wait
+  for a key and then quit. If the file cannot be opened for reading, then
+  this command does nothing.
+
 /F name flags regexp [act_type act_value]
   Display filters or add or change a filter. (Note that when adding filters
   using the configuration file, any ^ must be written as ^- because ^ has a

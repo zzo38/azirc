@@ -792,6 +792,15 @@ DefineCommand(ECHO) {
   for(i=0;i<argc;i++) fprintf(sysecho,"%s\n",argv[i]);
 }
 
+DefineCommand(ENFORCE) {
+  if(argc && fopen(argv[0],"r")) {
+    puts("\e[2J\e[m/ENFORCE failed!!!");
+    fflush(stdout);
+    read(0,inbuf,1);
+    exit(1);
+  }
+}
+
 DefineCommand(F) {
   char*p;
   FilterInfo*f;
