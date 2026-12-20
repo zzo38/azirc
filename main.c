@@ -926,6 +926,10 @@ DefineCommand(FAKER) {
   if(argc) log_send(SCRBACK_REMOTE,0,argv[0],strlen(argv[0]));
 }
 
+DefineCommand(FL) {
+  if(logfile) fflush(logfile);
+}
+
 DefineCommand(FTEST) {
   const char*s;
   FilterInfo*f;

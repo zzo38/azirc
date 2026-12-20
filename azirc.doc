@@ -218,6 +218,9 @@ the only prefix) means a IRC command.
 /FAKER text
   Act like it has received the text from the server.
 
+/FL
+  Flush log files.
+
 /FTEST name subject
   Test a filter.
 
